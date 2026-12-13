@@ -6,7 +6,8 @@ from contextlib import contextmanager
 
 from config import LOCK_TIMEOUT
 
-guard = threading.RLock()
+guard = threading.Lock()
+locks:dict[str,threading.RLock] = {}
 held:dict[str,list] = {} # key : [fd,count]
 
 if os.name == "nt":
@@ -31,7 +32,10 @@ else:
 def file_lock(path,timeout=LOCK_TIMEOUT):
     key = os.path.abspath(path) + ".lock"
 
-    if not guard.acquire(timeout=timeout):
+    with guard:
+        local = locks.setdefault(key, threading.RLock())
+
+    if not local.acquire(timeout=timeout):
         raise TimeoutError("Lock timed out")
 
     try:
@@ -41,7 +45,7 @@ def file_lock(path,timeout=LOCK_TIMEOUT):
                 yield
             finally:
                 held[key][1] -= 1
-                return
+            return
         fd = os.open(key, os.O_CREAT | os.O_RDWR, 0o600)
         try:
             if os.fstat(fd).st_size == 0:
@@ -67,7 +71,7 @@ def file_lock(path,timeout=LOCK_TIMEOUT):
         finally:
             os.close(fd)
     finally:
-        guard.release()
+        local.release()
 
 def fsync_dir(path):
     if os.name == "posix":
