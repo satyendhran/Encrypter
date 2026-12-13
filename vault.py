@@ -100,6 +100,97 @@ def decrypt_entry(name, encrypted, key):
         raise VaultError("Corrupted vault")
     return entry
 
+class Vault:
+    def __init__(self,tier,system_key,pendrive_key,entry_salt = None,blobs=None,legacy_key = None,legacy_names = ()):
+        self.tier = tier
+        self.entry_salt = entry_salt or secrets.token_bytes(32)
+        self._key = derive_keys(tier,self.entry_salt,system_key,pendrive_key)
+        self._blobs = dict(blobs or {})
+        self._legacy_key = legacy_key
+        self._legacy = set(legacy_names)
+
+    def names(self):
+        return sorted(self._blobs)
+
+    def __contains__(self,name):
+        return name in self._blobs
+
+    def __len__(self):
+        return len(self._blobs)
+
+    def get(self,name):
+        try:
+            blob = self._blobs[name]
+        except KeyError:
+            raise VaultError("Invalid vault name")
+
+    def put(self,name,entry):
+        validate_entry(name,entry)
+        if name not in self._blobs and len(self._blobs) >= MAX_ENTRIES:
+            raise VaultError("Too many vault entries")
+        blob = encrypt_entry(name, entry, self._key)
+        if decrypt_entry(name, entry, self._key) != entry:
+            raise VaultError("Invalid entry name")
+
+        self._blobs[name] = blob
+        self._legacy.discard(name)
+
+    def delete(self,name):
+        if name not in self._blobs:
+            raise VaultError("Invalid vault name")
+
+        del self._blobs[name]
+        self._legacy.discard(name)
+
+    def materialize(self):
+        return {"entries": {n: self.get(n) for n in self.names()}}
+
+    def rekey(self,system_key,pendrive_key):
+        fresh = Vault(self.tier,system_key,pendrive_key)
+        try:
+            for name in self.names():
+                fresh.put(name,self.get(name))
+        except BaseException:
+            fresh.close()
+            raise
+        return fresh
+
+    def upgrade_legacy(self):
+        for name in list(self._legacy):
+            entry = decrypt_entry(name, self._blobs[name], self._legacy_key)
+            self._blobs[name] = encrypt_entry(name, entry, self._key)
+            self._legacy.discard(name)
+        if self._legacy_key is not None:
+            wipe(self._legacy_key)
+            self._legacy_key = None
+
+    def seal(self,system_key,pendrive_key):
+        self.upgrade_legacy()
+        salt = secrets.token_bytes(32)
+        nonce_a = secrets.token_bytes(12)
+        nonce_b = secrets.token_bytes(24)
+        header = struct.pack(VAULT_HDR, VAULT_MAGIC, VAULT_VERSION, self.tier,
+                             salt, nonce_a, nonce_b)
+        key_a, key_b = derive_keys(self.tier, salt, system_key, pendrive_key)
+        document = {
+            "format": ENTRY_FORMAT,
+            "entry_salt": base64.b64encode(self.entry_salt).decode(),
+            "entries": self._blobs,
+        }
+        plaintext = json.dumps(document, separators=(",", ":")).encode()
+        inner = AESGCM(key_a).encrypt(nonce_a, pad(plaintext), header)
+        outer = bindings.crypto_aead_xchacha20poly1305_ietf_encrypt(
+            inner, header, nonce_b, key_b)
+        return header + outer
+
+    def close(self):
+        wipe(self._key)
+        if self._legacy_key is not None:
+            wipe(self._legacy_key)
+            self._legacy_key = None
+
+        self._blobs.clear()
+        self._legacy.clear()
 
 
 
