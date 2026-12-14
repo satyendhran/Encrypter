@@ -16,14 +16,18 @@ def gen_pass(length=20):
         raise ValueError("length must be at least 12")
     return "".join(secrets.choice(ALPHABET) for i in range(length))
 
-def totp_now(secret,digits,period,at):
+def totp_now(secret, digits=6, period=30, at=None):
+    if not isinstance(secret, str):
+        raise ValueError("invalid totp")
     cleaned = "".join(secret.split()).upper()
     try:
         key = base64.b32decode(cleaned+"="* (-len(cleaned) % 8))
     except (binascii.Error,ValueError):
         raise ValueError("invalid totp") from None
 
-    counter = int((time.time() if at is None else at)//8)
+    if period <= 0:
+        raise ValueError("invalid totp")
+    counter = int((time.time() if at is None else at)//period)
     digest = hmac.new(key, struct.pack(">Q", counter), "sha1").digest()
     offset = digest[-1] & 0xF
     value = struct.unpack(">I", digest[offset : offset + 4])[0] & 0x7FFFFFFF
