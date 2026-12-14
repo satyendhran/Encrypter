@@ -14,6 +14,8 @@ from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 from nacl import bindings
 from nacl.exceptions import CryptoError
 
+
+
 try:
     from .config import (BLOCK, ENTRY_FORMAT, MAX_ENTRIES, MAX_ENTRY_NAME_LEN,
                          MAX_ENTRY_SIZE, MAX_VAULT_SIZE, TIER_NAMES, TIER_SAFETY,
@@ -26,6 +28,9 @@ except ImportError:
                         VAULT_HDR, VAULT_HDR_LEN, VAULT_MAGIC, VAULT_VERSION)
     from crypto import VaultError, wipe
     from files import file_lock, readfile, safe_write
+
+UNKNOWNVAL = object()
+MAX_BLOB_LEN = (12 + MAX_ENTRY_SIZE + 16) * 4 // 3 + 8
 
 def ikm(tier,system_key,pendrive_key):
     if tier not in TIER_NAMES:
@@ -192,8 +197,183 @@ class Vault:
         self._blobs.clear()
         self._legacy.clear()
 
+def check_blob_map(entries):
+    if not isinstance(entries, dict) or len(entries) > MAX_ENTRIES:
+        raise VaultError("Too many entries")
+    for name,blob in entries.items():
+        validate_entry(name, blob)
+        if not isinstance(blob,str) or len(blob) > MAX_BLOB_LEN:
+            raise VaultError("Too many blobs")
+
+def open_blob(blob,tier,system_key,pendrive_key):
+    if len(blob) > MAX_VAULT_SIZE:
+        raise VaultError("Too many blobs")
+    if len(blob) < VAULT_HDR_LEN + 32:
+        raise VaultError("Too few blobs")
+
+    header = blob[:VAULT_HDR_LEN]
+    magic,version,file_tier,salt,nonce_a,nonce_b = struct.unpack(VAULT_HDR,header)
+    if magic != VAULT_MAGIC or version != VAULT_VERSION:
+        raise VaultError("Too many blobs")
+    if file_tier != tier:
+        raise VaultError("Wrong Version")
+    key_a, key_b = derive_keys(tier, salt, system_key, pendrive_key)
+    try:
+        inner = bindings.crypto_aead_xchacha20poly1305_ietf_decrypt(
+            blob[VAULT_HDR_LEN:],header, nonce_b, key_b
+        )
+        padded = AESGCM(key_a).decrypt(nonce_a, inner, header)
+    except (CryptoError,InvalidTag):
+        raise VaultError("Decrypt Failed") from None
+    try:
+        doc = json.loads(unpad(padded))
+    except ValueError:
+        raise VaultError("Corrupted Vault") from None
+
+    if not isinstance(doc, dict) or not isinstance(doc["entries"], dict):
+        raise VaultError("Corrupted Vault")
+
+    fmt = doc.get("format")
+    entries = doc["entries"]
+
+    if fmt == 3:
+        check_blob_map(entries)
+        try:
+            entry_salt = base64.b64decode(doc["entry_salt"], validate=True)
+        except (KeyError, TypeError, ValueError, binascii.Error):
+            raise VaultError("Corrupted vault") from None
+        if len(entry_salt) != 32:
+            raise VaultError("Corrupted vault")
+        return Vault(tier, system_key, pendrive_key,
+                           entry_salt=entry_salt, blobs=entries)
+    if fmt == 2:
+        check_blob_map(entries)
+        return Vault(tier, system_key, pendrive_key, blobs=entries,
+                           legacy_key=bytearray(key_a), legacy_names=entries)
+    if fmt is None:
+        validate_entries(doc)
+        sealed = Vault(tier, system_key, pendrive_key)
+        for name, entry in entries.items():
+            sealed.put(name, entry)
+        return sealed
+    raise VaultError("Unsupported vault format")
+
+def encrypt_vault(data,tier,system_key,pendrive_key):
+    validate_entries(data)
+    vault = Vault(tier, system_key, pendrive_key)
+    try:
+        for name,entry in data["entries"].items():
+            vault.put(name, entry)
+        return vault.seal(system_key,pendrive_key)
+    finally:
+        vault.close()
+
+def decrypt_vault(blob,tier,system_key,pendrive_key):
+    vault = open_blob(blob,tier,system_key,pendrive_key)
+    try:
+        return vault.materialize()
+    finally:
+        vault.close()
+
+def fingerprint(blob):
+    return hashlib.sha256(blob).hexdigest()
+
+def _read(path):
+    try:
+        return readfile(path,MAX_VAULT_SIZE)
+    except ValueError:
+        raise VaultError("Corrupted vault")
+
+def delete(path):
+    try:
+        os.unlink(path)
+    except OSError:
+        pass
+
+def read_vault(path,tier,system_key,pendrive_key):
+    try:
+        blob = _read(path)
+    except VaultError:
+        return Vault(tier,system_key,pendrive_key),None
+    return open_blob(blob,tier,system_key,pendrive_key),fingerprint(blob)
+
+def load_vault(path,tier,system_key,pendrive_key):
+    vault,_ = read_vault(path,tier,system_key,pendrive_key)
+    try:
+        return vault.materialize()
+    finally:
+        vault.close()
+
+def save_vault(path,data,tier,system_key,pendrive_key,keep_backup = True,expected = UNKNOWNVAL):
+    temporary = None
+    if isinstance(data, Mapping):
+        validate_entries(data)
+        temporary = Vault(tier, system_key, pendrive_key)
+        for name, entry in data["entries"].items():
+            temporary.put(name, entry)
+        sealed = temporary
+    else:
+        sealed = data
+    try:
+        with file_lock(path):
+            blob = sealed.seal(system_key, pendrive_key)
+            check = open_blob(blob, tier, system_key, pendrive_key)
+            try:
+                if (check._blobs != sealed._blobs
+                        or check.entry_salt != sealed.entry_salt):
+                    raise VaultError("Verification failed; vault not saved")
+            finally:
+                check.close()
+
+            current = _read(path) if os.path.exists(path) else None
+            if expected is not UNKNOWNVAL:
+                now = fingerprint(current) if current is not None else None
+                if now != expected:
+                    raise VaultError(
+                        "Vault changed on disk since it was loaded; reload and retry")
+            if keep_backup and current is not None:
+                try:
+                    open_blob(current, tier, system_key, pendrive_key).close()
+                except VaultError:
+                    pass
+                else:
+                    safe_write(path + ".bak", current)
+            safe_write(path, blob)
+            delete(path + ".journal")
+            return fingerprint(blob)
+    finally:
+        if temporary is not None:
+            temporary.close()
 
 
+def reencrypt_vault(path, tier, old_system, old_pendrive, new_system, new_pendrive):
+    with file_lock(path):
+        if not os.path.exists(path):
+            return False
+        old, _ = read_vault(path, tier, old_system, old_pendrive)
+        try:
+            new = old.rekey(new_system, new_pendrive)
+            try:
+                save_vault(path, new, tier, new_system, new_pendrive, keep_backup=False)
+            finally:
+                new.close()
+        finally:
+            old.close()
+        for suffix in (".bak", ".journal", ".corrupt"):
+            delete(path + suffix)
+        return True
 
+
+def restore_backup(path, tier, system_key, pendrive_key):
+    with file_lock(path):
+        bak = path + ".bak"
+        if not os.path.exists(bak):
+            raise VaultError("No backup found")
+        blob = _read(bak)
+        open_blob(blob, tier, system_key, pendrive_key).close()
+        if os.path.exists(path):
+            safe_write(path + ".corrupt", _read(path))
+        safe_write(path, blob)
+        return fingerprint(blob)
 
 
