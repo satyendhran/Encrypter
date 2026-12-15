@@ -10,11 +10,12 @@ else:
     from config import LOCK_TIMEOUT
 
 guard = threading.Lock()
-locks:dict[str,threading.RLock] = {}
-held:dict[str,list] = {}
+locks: dict[str, threading.RLock] = {}
+held: dict[str, list] = {}
 
 if os.name == "nt":
     import msvcrt
+
     def try_lock(fd):
         os.lseek(fd, 0, os.SEEK_SET)
         msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
@@ -22,17 +23,19 @@ if os.name == "nt":
     def unlock(fd):
         os.lseek(fd, 0, os.SEEK_SET)
         msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+
 else:
     import fcntl
+
     def try_lock(fd):
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-
 
     def unlock(fd):
         fcntl.flock(fd, fcntl.LOCK_UN)
 
+
 @contextmanager
-def file_lock(path,timeout=LOCK_TIMEOUT):
+def file_lock(path, timeout=LOCK_TIMEOUT):
     key = os.path.abspath(path) + ".lock"
 
     with guard:
@@ -76,6 +79,7 @@ def file_lock(path,timeout=LOCK_TIMEOUT):
     finally:
         local.release()
 
+
 def fsync_dir(path):
     if os.name == "posix":
         dfd = os.open(path, os.O_RDONLY)
@@ -84,9 +88,12 @@ def fsync_dir(path):
         finally:
             os.close(dfd)
 
-def safe_write(path,data,mode=0o600):
+
+def safe_write(path, data, mode=0o600):
     dirname = os.path.dirname(path) or "."
-    tmp_path = os.path.join(dirname, f"{os.path.basename(path)}.{secrets.token_hex(8)}.tmp")
+    tmp_path = os.path.join(
+        dirname, f"{os.path.basename(path)}.{secrets.token_hex(8)}.tmp"
+    )
     fd = os.open(tmp_path, os.O_CREAT | os.O_WRONLY | os.O_EXCL, mode)
     try:
         with os.fdopen(fd, "wb") as f:
@@ -95,10 +102,10 @@ def safe_write(path,data,mode=0o600):
             os.fsync(f.fileno())
         os.replace(tmp_path, path)
         try:
-            os.chmod(path,mode)
+            os.chmod(path, mode)
         except OSError:
             pass
-    except BaseException as e:
+    except BaseException:
         try:
             os.unlink(tmp_path)
         except OSError:
@@ -106,7 +113,8 @@ def safe_write(path,data,mode=0o600):
         raise
     fsync_dir(dirname)
 
-def readfile(path,max_size=None):
+
+def readfile(path, max_size=None):
     with open(path, "rb") as f:
         data = f.read() if max_size is None else f.read(max_size + 1)
     if max_size is not None and len(data) > max_size:

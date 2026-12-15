@@ -14,71 +14,256 @@ from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 from nacl import bindings
 from nacl.exceptions import CryptoError
 
-
-
 if __package__:
-    from .config import (BLOCK, ENTRY_FORMAT, MAX_ENTRIES, MAX_ENTRY_NAME_LEN,
-                         MAX_ENTRY_SIZE, MAX_VAULT_SIZE, TIER_NAMES, TIER_SAFETY,
-                         VAULT_HDR, VAULT_HDR_LEN, VAULT_MAGIC, VAULT_VERSION)
-    from .crypto import VaultError, wipe
+    from .config import (
+        BLOCK,
+        ENTRY_FORMAT,
+        KEY_LEN,
+        KEY_SALT_LEN,
+        MAX_ENTRIES,
+        MAX_ENTRY_NAME_LEN,
+        MAX_ENTRY_SIZE,
+        MAX_HISTORY,
+        MAX_VAULT_SIZE,
+        TIER_CONFIDENTIAL,
+        TIER_NAMES,
+        TIER_SAFETY,
+        VAULT_HDR,
+        VAULT_HDR_LEN,
+        VAULT_MAGIC,
+        VAULT_VERSION,
+    )
+    from .crypto import KDF_MEM, KDF_OPS, VaultError, check_password, wipe, wrap_key
     from .files import file_lock, readfile, safe_write
 else:
-    from config import (BLOCK, ENTRY_FORMAT, MAX_ENTRIES, MAX_ENTRY_NAME_LEN,
-                        MAX_ENTRY_SIZE, MAX_VAULT_SIZE, TIER_NAMES, TIER_SAFETY,
-                        VAULT_HDR, VAULT_HDR_LEN, VAULT_MAGIC, VAULT_VERSION)
-    from crypto import VaultError, wipe
+    from config import (
+        BLOCK,
+        ENTRY_FORMAT,
+        KEY_LEN,
+        KEY_SALT_LEN,
+        MAX_ENTRIES,
+        MAX_ENTRY_NAME_LEN,
+        MAX_ENTRY_SIZE,
+        MAX_HISTORY,
+        MAX_VAULT_SIZE,
+        TIER_CONFIDENTIAL,
+        TIER_NAMES,
+        TIER_SAFETY,
+        VAULT_HDR,
+        VAULT_HDR_LEN,
+        VAULT_MAGIC,
+        VAULT_VERSION,
+    )
+    from crypto import KDF_MEM, KDF_OPS, VaultError, check_password, wipe, wrap_key
     from files import file_lock, readfile, safe_write
 
 UNKNOWNVAL = object()
 MAX_BLOB_LEN = (12 + MAX_ENTRY_SIZE + 16) * 4 // 3 + 8
+ENTRY_KEYS = frozenset({"user", "password", "modified", "history", "totp", "notes"})
+HISTORY_KEYS = frozenset({"password", "changed"})
+POLICY_KEYS = frozenset(
+    {
+        "secret",
+        "digits",
+        "period",
+        "algorithm",
+        "last_step",
+        "failed_attempts",
+        "locked_until",
+    }
+)
 
-def ikm(tier,system_key,pendrive_key):
+
+def _is_int(value):
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def pw_bytes(password):
+    if password is None:
+        return None
+    if isinstance(password, str):
+        if not password:
+            raise VaultError("Password must not be empty")
+        return bytearray(password.encode("utf-8"))
+    if isinstance(password, (bytes, bytearray)):
+        if not password:
+            raise VaultError("Password must not be empty")
+        return bytearray(password)
+    raise VaultError("Password must be text")
+
+
+def check_tier_pw(tier, password):
+    if tier not in (TIER_SAFETY, TIER_CONFIDENTIAL):
+        return
+    name = "Confidential" if tier == TIER_CONFIDENTIAL else "Safety"
+    if password is None:
+        raise VaultError(f"{name} vault requires a password")
+    if isinstance(password, (bytes, bytearray)):
+        if not password:
+            raise VaultError(f"{name} vault requires a password")
+        try:
+            text = bytes(password).decode("utf-8")
+        except UnicodeDecodeError:
+            raise VaultError("Password must be text") from None
+    elif isinstance(password, str):
+        text = password
+    else:
+        raise VaultError("Password must be text")
+    if tier == TIER_CONFIDENTIAL:
+        check_password(text)
+    elif not text:
+        raise VaultError(f"{name} vault requires a password")
+
+
+def ikm(tier, system_key, pendrive_key, secret=None):
     if tier not in TIER_NAMES:
         raise VaultError("Invalid tier name") from None
     if tier == TIER_SAFETY and pendrive_key is None:
         raise VaultError("Safety vault requires the pendrive key")
+    if tier == TIER_CONFIDENTIAL and pendrive_key is None:
+        raise VaultError("Confidential vault requires the pendrive key")
+    if not isinstance(system_key, (bytes, bytearray)) or len(system_key) != KEY_LEN:
+        raise VaultError("Invalid system key")
+    if pendrive_key is not None and (
+        not isinstance(pendrive_key, (bytes, bytearray)) or len(pendrive_key) != KEY_LEN
+    ):
+        raise VaultError("Invalid pendrive key")
 
-    parts = [system_key, pendrive_key] if tier == TIER_SAFETY else [system_key]
+    parts = (
+        [system_key, pendrive_key]
+        if tier in (TIER_SAFETY, TIER_CONFIDENTIAL)
+        else [system_key]
+    )
+    if secret is not None:
+        parts.append(secret)
     return bytearray(b"".join(struct.pack(">I", len(p)) + bytes(p) for p in parts))
 
-def hkdf(salt,info,ikm):
+
+def hkdf(salt, info, ikm):
     return HKDF(algorithm=hashes.SHA256(), length=32, salt=salt, info=info).derive(ikm)
 
-def derive_keys(tier,entry_salt,system_key,pendrive_key):
-    ikm_ = ikm(tier,system_key,pendrive_key)
-    try:
-        info = b"vault-v3|" + TIER_NAMES[tier] + b"|entry"
-        return bytearray(hkdf(entry_salt, info, ikm_))
-    finally:
-        wipe(ikm_)
 
-def pad(data):
+def derive_entry_key(tier, entry_salt, system_key, pendrive_key, password=None):
+    check_tier_pw(tier, password)
+    pw = pw_bytes(password)
+    try:
+        ikm_ = ikm(tier, system_key, pendrive_key, pw)
+        try:
+            info = b"vault-v3|" + TIER_NAMES[tier] + b"|entry"
+            return bytearray(hkdf(entry_salt, info, ikm_))
+        finally:
+            wipe(ikm_)
+    finally:
+        if pw is not None:
+            wipe(pw)
+
+
+def derive_keys(tier, salt, system_key, pendrive_key, password=None):
+    check_tier_pw(tier, password)
+    pw = pw_bytes(password)
+    pw_key = None
+    try:
+        if pw is not None:
+            pw_key = bytearray(
+                wrap_key(bytes(pw), salt[:KEY_SALT_LEN], KDF_OPS, KDF_MEM)
+            )
+        ikm_ = ikm(tier, system_key, pendrive_key, pw_key)
+        try:
+            prefix = b"vault-v3|" + TIER_NAMES[tier]
+            return (
+                bytearray(hkdf(salt, prefix + b"|aes", ikm_)),
+                bytearray(hkdf(salt, prefix + b"|xchacha", ikm_)),
+            )
+        finally:
+            wipe(ikm_)
+    finally:
+        if pw is not None:
+            wipe(pw)
+        if pw_key is not None:
+            wipe(pw_key)
+
+
+def pad(data, block=BLOCK):
     framed = struct.pack(">Q", len(data)) + data
-    return framed + bytes((-len(framed)) % BLOCK)
+    return framed + bytes((-len(framed)) % block)
+
 
 def unpad(data):
     if len(data) < 8 or len(data) % BLOCK != 0:
         raise VaultError("Invalid block size")
 
-    n, = struct.unpack(">Q", data[:8])
-    if n>len(data) - 8 or not any(data[8+n:]):
+    (n,) = struct.unpack(">Q", data[:8])
+    if n > len(data) - 8 or any(data[8 + n :]):
         raise VaultError("Invalid block size")
-    return data[8:8+n]
+    return data[8 : 8 + n]
+
 
 def validate_entry_name(name):
     if not isinstance(name, str) or not name or len(name) > MAX_ENTRY_NAME_LEN:
         raise VaultError("Invalid entry name")
 
-def validate_entry(name,entry):
+
+def validate_entry(name, entry):
     validate_entry_name(name)
     if not isinstance(entry, dict):
         raise VaultError("Invalid entry name")
+    if name == "__safety_totp__":
+        if set(entry) - POLICY_KEYS or not {
+            "secret",
+            "digits",
+            "period",
+            "algorithm",
+        } <= set(entry):
+            raise VaultError("Invalid Safety TOTP policy")
+        if not isinstance(entry["secret"], str) or not entry["secret"]:
+            raise VaultError("Invalid Safety TOTP policy")
+        if not _is_int(entry["digits"]) or entry["digits"] not in (6, 8):
+            raise VaultError("Invalid Safety TOTP policy")
+        if not _is_int(entry["period"]) or entry["period"] <= 0:
+            raise VaultError("Invalid Safety TOTP policy")
+        if not isinstance(entry["algorithm"], str) or entry[
+            "algorithm"
+        ].upper() not in {"SHA1", "SHA256", "SHA512"}:
+            raise VaultError("Invalid Safety TOTP policy")
+        if entry.get("last_step") is not None and not _is_int(entry["last_step"]):
+            raise VaultError("Invalid Safety TOTP policy")
+        for key in ("failed_attempts", "locked_until"):
+            if key in entry and (not _is_int(entry[key]) or entry[key] < 0):
+                raise VaultError("Invalid Safety TOTP policy")
+    else:
+        if set(entry) - ENTRY_KEYS:
+            raise VaultError("Invalid entry schema")
+        for key in ("user", "password", "notes"):
+            if key in entry and not isinstance(entry[key], str):
+                raise VaultError("Invalid entry schema")
+        if "totp" in entry and (
+            not isinstance(entry["totp"], str) or not entry["totp"]
+        ):
+            raise VaultError("Invalid entry schema")
+        if "modified" in entry and (
+            not _is_int(entry["modified"]) or entry["modified"] < 0
+        ):
+            raise VaultError("Invalid entry schema")
+        if "history" in entry:
+            history = entry["history"]
+            if not isinstance(history, list) or len(history) > MAX_HISTORY:
+                raise VaultError("Invalid entry schema")
+            for item in history:
+                if not isinstance(item, dict) or set(item) - HISTORY_KEYS:
+                    raise VaultError("Invalid entry schema")
+                if not isinstance(item.get("password"), str):
+                    raise VaultError("Invalid entry schema")
+                if item.get("changed") is not None and (
+                    not _is_int(item["changed"]) or item["changed"] < 0
+                ):
+                    raise VaultError("Invalid entry schema")
     try:
         size = len(json.dumps(entry, separators=(",", ":")).encode())
-    except (TypeError,ValueError):
+    except (TypeError, ValueError):
         raise VaultError("Invalid entry name") from None
     if size > MAX_ENTRY_SIZE:
         raise VaultError("Entry is too large") from None
+
 
 def validate_entries(data):
     if not isinstance(data, dict) or not isinstance(data.get("entries"), dict):
@@ -88,43 +273,59 @@ def validate_entries(data):
     for name, entry in data["entries"].items():
         validate_entry(name, entry)
 
-def encrypt_entry(name,entry,key):
+
+def encrypt_entry(name, entry, key):
     nonce = secrets.token_bytes(12)
     payload = json.dumps(entry, separators=(",", ":")).encode()
-    encrypted = AESGCM(key).encrypt(nonce, payload,name.encode())
-    return base64.b64encode(encrypted).decode()
+    encrypted = AESGCM(key).encrypt(nonce, payload, name.encode())
+    return base64.b64encode(nonce + encrypted).decode()
+
 
 def decrypt_entry(name, encrypted, key):
     try:
         blob = base64.b64decode(encrypted.encode(), validate=True)
-        payload = AESGCM(key).decrypt(blob[:12],blob[12:],name.encode())
+        payload = AESGCM(key).decrypt(blob[:12], blob[12:], name.encode())
         entry = json.loads(payload)
-    except (TypeError,ValueError,AttributeError,InvalidTag):
+    except (TypeError, ValueError, AttributeError, InvalidTag):
         raise VaultError("Invalid entry name") from None
-    if not isinstance(entry, dict):
-        raise VaultError("Corrupted vault")
+    validate_entry(name, entry)
     return entry
 
+
 class Vault:
-    def __init__(self,tier,system_key,pendrive_key,entry_salt = None,blobs=None,legacy_key = None,legacy_names = ()):
+    def __init__(
+        self,
+        tier,
+        system_key,
+        pendrive_key,
+        entry_salt=None,
+        blobs=None,
+        legacy_key=None,
+        legacy_names=(),
+        password=None,
+        totp_hash=None,
+    ):
         self.tier = tier
         self.entry_salt = entry_salt or secrets.token_bytes(32)
-        self._key = derive_keys(tier,self.entry_salt,system_key,pendrive_key)
+        self._key = derive_entry_key(
+            tier, self.entry_salt, system_key, pendrive_key, password=password
+        )
         self._blobs = dict(blobs or {})
         self._legacy_key = legacy_key
         self._legacy = set(legacy_names)
+        self.totp_hash = totp_hash
         self._closed = False
 
     def names(self):
         return sorted(self._blobs)
 
-    def __contains__(self,name):
+    def __contains__(self, name):
         return name in self._blobs
 
     def __len__(self):
         return len(self._blobs)
 
-    def get(self,name):
+    def get(self, name):
         if self._closed:
             raise VaultError("Vault is closed")
         try:
@@ -134,8 +335,10 @@ class Vault:
         key = self._legacy_key if name in self._legacy else self._key
         return decrypt_entry(name, blob, key)
 
-    def put(self,name,entry):
-        validate_entry(name,entry)
+    def put(self, name, entry):
+        if self._closed:
+            raise VaultError("Vault is closed")
+        validate_entry(name, entry)
         if name not in self._blobs and len(self._blobs) >= MAX_ENTRIES:
             raise VaultError("Too many vault entries")
         blob = encrypt_entry(name, entry, self._key)
@@ -145,7 +348,7 @@ class Vault:
         self._blobs[name] = blob
         self._legacy.discard(name)
 
-    def delete(self,name):
+    def delete(self, name):
         if name not in self._blobs:
             raise VaultError("Invalid vault name")
 
@@ -155,11 +358,17 @@ class Vault:
     def materialize(self):
         return {"entries": {n: self.get(n) for n in self.names()}}
 
-    def rekey(self,system_key,pendrive_key):
-        fresh = Vault(self.tier,system_key,pendrive_key)
+    def rekey(self, system_key, pendrive_key, password=None):
+        fresh = Vault(
+            self.tier,
+            system_key,
+            pendrive_key,
+            password=password,
+            totp_hash=self.totp_hash,
+        )
         try:
             for name in self.names():
-                fresh.put(name,self.get(name))
+                fresh.put(name, self.get(name))
         except BaseException:
             fresh.close()
             raise
@@ -174,24 +383,31 @@ class Vault:
             wipe(self._legacy_key)
             self._legacy_key = None
 
-    def seal(self,system_key,pendrive_key):
+    def seal(self, system_key, pendrive_key, password=None):
         self.upgrade_legacy()
         salt = secrets.token_bytes(32)
         nonce_a = secrets.token_bytes(12)
         nonce_b = secrets.token_bytes(24)
-        header = struct.pack(VAULT_HDR, VAULT_MAGIC, VAULT_VERSION, self.tier,
-                             salt, nonce_a, nonce_b)
-        key_a, key_b = derive_keys(self.tier, salt, system_key, pendrive_key)
+        header = struct.pack(
+            VAULT_HDR, VAULT_MAGIC, VAULT_VERSION, self.tier, salt, nonce_a, nonce_b
+        )
+        key_a, key_b = derive_keys(
+            self.tier, salt, system_key, pendrive_key, password=password
+        )
         document = {
             "format": ENTRY_FORMAT,
             "entry_salt": base64.b64encode(self.entry_salt).decode(),
             "entries": self._blobs,
         }
+        if self.totp_hash is not None:
+            document["totp_hash"] = self.totp_hash
         plaintext = json.dumps(document, separators=(",", ":")).encode()
+        block = BLOCK * 4 if self.tier == TIER_CONFIDENTIAL else BLOCK
         try:
-            inner = AESGCM(key_a).encrypt(nonce_a, pad(plaintext), header)
+            inner = AESGCM(key_a).encrypt(nonce_a, pad(plaintext, block=block), header)
             outer = bindings.crypto_aead_xchacha20poly1305_ietf_encrypt(
-                inner, header, nonce_b, key_b)
+                inner, header, nonce_b, bytes(key_b)
+            )
             return header + outer
         finally:
             wipe(key_a)
@@ -209,34 +425,36 @@ class Vault:
         self._legacy.clear()
         self._closed = True
 
+
 def check_blob_map(entries):
     if not isinstance(entries, dict) or len(entries) > MAX_ENTRIES:
         raise VaultError("Too many entries")
-    for name,blob in entries.items():
+    for name, blob in entries.items():
         validate_entry_name(name)
-        if not isinstance(blob,str) or len(blob) > MAX_BLOB_LEN:
+        if not isinstance(blob, str) or len(blob) > MAX_BLOB_LEN:
             raise VaultError("Too many blobs")
 
-def open_blob(blob,tier,system_key,pendrive_key):
+
+def open_blob(blob, tier, system_key, pendrive_key, password=None):
     if len(blob) > MAX_VAULT_SIZE:
         raise VaultError("Too many blobs")
     if len(blob) < VAULT_HDR_LEN + 32:
         raise VaultError("Too few blobs")
 
     header = blob[:VAULT_HDR_LEN]
-    magic,version,file_tier,salt,nonce_a,nonce_b = struct.unpack(VAULT_HDR,header)
+    magic, version, file_tier, salt, nonce_a, nonce_b = struct.unpack(VAULT_HDR, header)
     if magic != VAULT_MAGIC or version != VAULT_VERSION:
         raise VaultError("Too many blobs")
     if file_tier != tier:
         raise VaultError("Wrong Version")
-    key_a, key_b = derive_keys(tier, salt, system_key, pendrive_key)
+    key_a, key_b = derive_keys(tier, salt, system_key, pendrive_key, password=password)
     try:
         try:
             inner = bindings.crypto_aead_xchacha20poly1305_ietf_decrypt(
-                blob[VAULT_HDR_LEN:],header, nonce_b, key_b
+                blob[VAULT_HDR_LEN:], header, nonce_b, bytes(key_b)
             )
             padded = AESGCM(key_a).decrypt(nonce_a, inner, header)
-        except (CryptoError,InvalidTag):
+        except (CryptoError, InvalidTag):
             raise VaultError("Decrypt Failed") from None
 
         try:
@@ -249,6 +467,9 @@ def open_blob(blob,tier,system_key,pendrive_key):
 
         fmt = doc.get("format")
         entries = doc["entries"]
+        totp_hash = doc.get("totp_hash")
+        if totp_hash is not None and not isinstance(totp_hash, str):
+            raise VaultError("Corrupted vault")
 
         if fmt == 3:
             check_blob_map(entries)
@@ -258,15 +479,32 @@ def open_blob(blob,tier,system_key,pendrive_key):
                 raise VaultError("Corrupted vault") from None
             if len(entry_salt) != 32:
                 raise VaultError("Corrupted vault")
-            return Vault(tier, system_key, pendrive_key,
-                         entry_salt=entry_salt, blobs=entries)
+            return Vault(
+                tier,
+                system_key,
+                pendrive_key,
+                entry_salt=entry_salt,
+                blobs=entries,
+                password=password,
+                totp_hash=totp_hash,
+            )
         if fmt == 2:
             check_blob_map(entries)
-            return Vault(tier, system_key, pendrive_key, blobs=entries,
-                         legacy_key=bytearray(key_a), legacy_names=entries)
+            return Vault(
+                tier,
+                system_key,
+                pendrive_key,
+                blobs=entries,
+                legacy_key=bytearray(key_a),
+                legacy_names=entries,
+                password=password,
+                totp_hash=totp_hash,
+            )
         if fmt is None:
             validate_entries(doc)
-            sealed = Vault(tier, system_key, pendrive_key)
+            sealed = Vault(
+                tier, system_key, pendrive_key, password=password, totp_hash=totp_hash
+            )
             for name, entry in entries.items():
                 sealed.put(name, entry)
             return sealed
@@ -275,31 +513,36 @@ def open_blob(blob,tier,system_key,pendrive_key):
         wipe(key_a)
         wipe(key_b)
 
-def encrypt_vault(data,tier,system_key,pendrive_key):
+
+def encrypt_vault(data, tier, system_key, pendrive_key, password=None):
     validate_entries(data)
-    vault = Vault(tier, system_key, pendrive_key)
+    vault = Vault(tier, system_key, pendrive_key, password=password)
     try:
-        for name,entry in data["entries"].items():
+        for name, entry in data["entries"].items():
             vault.put(name, entry)
-        return vault.seal(system_key,pendrive_key)
+        return vault.seal(system_key, pendrive_key, password=password)
     finally:
         vault.close()
 
-def decrypt_vault(blob,tier,system_key,pendrive_key):
-    vault = open_blob(blob,tier,system_key,pendrive_key)
+
+def decrypt_vault(blob, tier, system_key, pendrive_key, password=None):
+    vault = open_blob(blob, tier, system_key, pendrive_key, password=password)
     try:
         return vault.materialize()
     finally:
         vault.close()
 
+
 def fingerprint(blob):
     return hashlib.sha256(blob).hexdigest()
 
+
 def _read(path):
     try:
-        return readfile(path,MAX_VAULT_SIZE)
+        return readfile(path, MAX_VAULT_SIZE)
     except ValueError:
         raise VaultError("Corrupted vault")
+
 
 def delete(path):
     try:
@@ -307,27 +550,41 @@ def delete(path):
     except OSError:
         pass
 
-def read_vault(path,tier,system_key,pendrive_key):
+
+def read_vault(path, tier, system_key, pendrive_key, password=None):
     try:
         blob = _read(path)
     except FileNotFoundError:
-        return Vault(tier,system_key,pendrive_key),None
+        return Vault(tier, system_key, pendrive_key, password=password), None
     except VaultError:
         raise
-    return open_blob(blob,tier,system_key,pendrive_key),fingerprint(blob)
+    return open_blob(
+        blob, tier, system_key, pendrive_key, password=password
+    ), fingerprint(blob)
 
-def load_vault(path,tier,system_key,pendrive_key):
-    vault,_ = read_vault(path,tier,system_key,pendrive_key)
+
+def load_vault(path, tier, system_key, pendrive_key, password=None):
+    vault, _ = read_vault(path, tier, system_key, pendrive_key, password=password)
     try:
         return vault.materialize()
     finally:
         vault.close()
 
-def save_vault(path,data,tier,system_key,pendrive_key,keep_backup = True,expected = UNKNOWNVAL):
+
+def save_vault(
+    path,
+    data,
+    tier,
+    system_key,
+    pendrive_key,
+    keep_backup=True,
+    expected=UNKNOWNVAL,
+    password=None,
+):
     temporary = None
     if isinstance(data, Mapping):
         validate_entries(data)
-        temporary = Vault(tier, system_key, pendrive_key)
+        temporary = Vault(tier, system_key, pendrive_key, password=password)
         for name, entry in data["entries"].items():
             temporary.put(name, entry)
         sealed = temporary
@@ -335,11 +592,13 @@ def save_vault(path,data,tier,system_key,pendrive_key,keep_backup = True,expecte
         sealed = data
     try:
         with file_lock(path):
-            blob = sealed.seal(system_key, pendrive_key)
-            check = open_blob(blob, tier, system_key, pendrive_key)
+            blob = sealed.seal(system_key, pendrive_key, password=password)
+            check = open_blob(blob, tier, system_key, pendrive_key, password=password)
             try:
-                if (check._blobs != sealed._blobs
-                        or check.entry_salt != sealed.entry_salt):
+                if (
+                    check._blobs != sealed._blobs
+                    or check.entry_salt != sealed.entry_salt
+                ):
                     raise VaultError("Verification failed; vault not saved")
             finally:
                 check.close()
@@ -349,10 +608,13 @@ def save_vault(path,data,tier,system_key,pendrive_key,keep_backup = True,expecte
                 now = fingerprint(current) if current is not None else None
                 if now != expected:
                     raise VaultError(
-                        "Vault changed on disk since it was loaded; reload and retry")
+                        "Vault changed on disk since it was loaded; reload and retry"
+                    )
             if keep_backup and current is not None:
                 try:
-                    open_blob(current, tier, system_key, pendrive_key).close()
+                    open_blob(
+                        current, tier, system_key, pendrive_key, password=password
+                    ).close()
                 except VaultError:
                     pass
                 else:
@@ -365,34 +627,75 @@ def save_vault(path,data,tier,system_key,pendrive_key,keep_backup = True,expecte
             temporary.close()
 
 
-def reencrypt_vault(path, tier, old_system, old_pendrive, new_system, new_pendrive):
-    with file_lock(path):
-        if not os.path.exists(path):
-            return False
-        old, _ = read_vault(path, tier, old_system, old_pendrive)
+def build_rekeyed_blob(
+    path,
+    tier,
+    old_system,
+    old_pendrive,
+    new_system,
+    new_pendrive,
+    old_password=None,
+    new_password=None,
+):
+    if not os.path.exists(path):
+        return None
+    old, _ = read_vault(path, tier, old_system, old_pendrive, password=old_password)
+    try:
+        new = old.rekey(new_system, new_pendrive, password=new_password)
         try:
-            new = old.rekey(new_system, new_pendrive)
+            blob = new.seal(new_system, new_pendrive, password=new_password)
+            check = open_blob(
+                blob, tier, new_system, new_pendrive, password=new_password
+            )
             try:
-                save_vault(path, new, tier, new_system, new_pendrive, keep_backup=False)
+                if check._blobs != new._blobs or check.entry_salt != new.entry_salt:
+                    raise VaultError("Verification failed; vault not saved")
             finally:
-                new.close()
+                check.close()
+            return blob
         finally:
-            old.close()
+            new.close()
+    finally:
+        old.close()
+
+
+def reencrypt_vault(
+    path,
+    tier,
+    old_system,
+    old_pendrive,
+    new_system,
+    new_pendrive,
+    old_password=None,
+    new_password=None,
+):
+    with file_lock(path):
+        blob = build_rekeyed_blob(
+            path,
+            tier,
+            old_system,
+            old_pendrive,
+            new_system,
+            new_pendrive,
+            old_password=old_password,
+            new_password=new_password,
+        )
+        if blob is None:
+            return False
+        safe_write(path, blob)
         for suffix in (".bak", ".journal", ".corrupt"):
             delete(path + suffix)
         return True
 
 
-def restore_backup(path, tier, system_key, pendrive_key):
+def restore_backup(path, tier, system_key, pendrive_key, password=None):
     with file_lock(path):
         bak = path + ".bak"
         if not os.path.exists(bak):
             raise VaultError("No backup found")
         blob = _read(bak)
-        open_blob(blob, tier, system_key, pendrive_key).close()
+        open_blob(blob, tier, system_key, pendrive_key, password=password).close()
         if os.path.exists(path):
             safe_write(path + ".corrupt", _read(path))
         safe_write(path, blob)
         return fingerprint(blob)
-
-

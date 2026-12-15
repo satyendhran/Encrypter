@@ -5,15 +5,25 @@ import struct
 from nacl import bindings
 
 if __package__:
-    from .config import (EXPORT_HDR, EXPORT_HDR_LEN, EXPORT_MAGIC, EXPORT_VERSION,
-                         MAX_VAULT_SIZE)
+    from .config import (
+        EXPORT_HDR,
+        EXPORT_HDR_LEN,
+        EXPORT_MAGIC,
+        EXPORT_VERSION,
+        MAX_VAULT_SIZE,
+    )
     from .crypto import VaultError, check_kdf_cons, check_password, wrap_key
     from .files import readfile, safe_write
     from .password import normalize_totp
     from .vault import validate_entries
 else:
-    from config import (EXPORT_HDR, EXPORT_HDR_LEN, EXPORT_MAGIC, EXPORT_VERSION,
-                        MAX_VAULT_SIZE)
+    from config import (
+        EXPORT_HDR,
+        EXPORT_HDR_LEN,
+        EXPORT_MAGIC,
+        EXPORT_VERSION,
+        MAX_VAULT_SIZE,
+    )
     from crypto import VaultError, check_kdf_cons, check_password, wrap_key
     from files import readfile, safe_write
     from password import normalize_totp
@@ -30,12 +40,15 @@ def export_entries(store, path, passphrase):
     ops, mem = crypto.KDF_OPS, crypto.KDF_MEM
     salt = secrets.token_bytes(16)
     nonce = secrets.token_bytes(24)
-    header = struct.pack(EXPORT_HDR, EXPORT_MAGIC, EXPORT_VERSION, ops, mem) + salt + nonce
+    header = (
+        struct.pack(EXPORT_HDR, EXPORT_MAGIC, EXPORT_VERSION, ops, mem) + salt + nonce
+    )
     payload = json.dumps(
         {"entries": {n: store.get(n) for n in store.names()}}, separators=(",", ":")
     ).encode()
     ct = bindings.crypto_aead_xchacha20poly1305_ietf_encrypt(
-        payload, header, nonce, wrap_key(passphrase.encode(), salt, ops, mem))
+        payload, header, nonce, wrap_key(passphrase.encode(), salt, ops, mem)
+    )
     safe_write(path, header + ct)
 
 
@@ -55,7 +68,11 @@ def read_export(path, passphrase):
     header = blob[: off + 40]
     try:
         payload = bindings.crypto_aead_xchacha20poly1305_ietf_decrypt(
-            blob[off + 40 :], header, nonce, wrap_key(passphrase.encode(), salt, ops, mem))
+            blob[off + 40 :],
+            header,
+            nonce,
+            wrap_key(passphrase.encode(), salt, ops, mem),
+        )
     except Exception:
         raise VaultError("Wrong passphrase or corrupted export") from None
     try:
@@ -81,8 +98,13 @@ def merge(store, entries, overwrite):
         if name in store and not overwrite:
             skipped += 1
             continue
-        store.set(name, entry.get("user", ""), entry.get("password", ""),
-                  totp=clean_totp(entry.get("totp")), notes=entry.get("notes"))
+        store.set(
+            name,
+            entry.get("user", ""),
+            entry.get("password", ""),
+            totp=clean_totp(entry.get("totp")),
+            notes=entry.get("notes"),
+        )
         added += 1
     return added, skipped
 
@@ -110,7 +132,9 @@ def import_json(store, path, overwrite=False):
             continue
         name = str(item.get("name") or "unnamed")[:240]
         unique, n = name, 1
-        while unique in seen or (unique in store and not overwrite and unique not in entries):
+        while unique in seen or (
+            unique in store and not overwrite and unique not in entries
+        ):
             n += 1
             unique = f"{name} ({n})"
         seen.add(unique)

@@ -1,6 +1,5 @@
 import base64
 import binascii
-import hashlib
 import hmac
 import secrets
 import struct
@@ -12,10 +11,12 @@ if __package__:
 else:
     from config import ALPHABET, CLIPBOARD_SECONDS
 
+
 def gen_pass(length=20):
     if length < 12:
         raise ValueError("length must be at least 12")
     return "".join(secrets.choice(ALPHABET) for i in range(length))
+
 
 def parse_totp_uri(value):
     if not isinstance(value, str) or not value.lower().startswith("otpauth://"):
@@ -66,7 +67,7 @@ def normalize_totp(secret_or_uri):
         raise ValueError("invalid totp")
     try:
         key = base64.b32decode(cleaned + "=" * (-len(cleaned) % 8), casefold=True)
-    except (binascii.Error,ValueError):
+    except (binascii.Error, ValueError):
         raise ValueError("invalid totp") from None
     if not key:
         raise ValueError("invalid totp")
@@ -88,8 +89,8 @@ def totp_now(secret, digits=6, period=30, at=None, algorithm="SHA1"):
     if algorithm not in {"SHA1", "SHA256", "SHA512"}:
         raise ValueError("invalid totp")
     key = base64.b32decode(secret + "=" * (-len(secret) % 8), casefold=True)
-    
-    counter = int((time.time() if at is None else at)//period)
+
+    counter = int((time.time() if at is None else at) // period)
     digest = hmac.new(key, struct.pack(">Q", counter), algorithm.lower()).digest()
     offset = digest[-1] & 0xF
     value = struct.unpack(">I", digest[offset : offset + 4])[0] & 0x7FFFFFFF
@@ -112,15 +113,20 @@ def totp_uri(secret, account, issuer=None, digits=6, period=30, algorithm="SHA1"
     if algorithm not in {"SHA1", "SHA256", "SHA512"}:
         raise ValueError("invalid totp algorithm")
     label = f"{issuer}:{account}" if issuer else account
-    query = {"secret": secret, "digits": digits, "period": period,
-             "algorithm": algorithm}
+    query = {
+        "secret": secret,
+        "digits": digits,
+        "period": period,
+        "algorithm": algorithm,
+    }
     if issuer:
         query["issuer"] = issuer
-    return "otpauth://totp/{}?{}".format(
-        quote(label, safe=""), urlencode(query))
+    return "otpauth://totp/{}?{}".format(quote(label, safe=""), urlencode(query))
 
-def totp_left(period=30,at=None):
+
+def totp_left(period=30, at=None):
     return period - int((time.time() if at is None else at) % period)
+
 
 def copy_temp(secret):
     import pyperclip
@@ -137,19 +143,3 @@ def copy_temp(secret):
                 pyperclip.copy("")
         except pyperclip.PyperclipException:
             pass
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
