@@ -16,13 +16,13 @@ from nacl.exceptions import CryptoError
 
 
 
-try:
+if __package__:
     from .config import (BLOCK, ENTRY_FORMAT, MAX_ENTRIES, MAX_ENTRY_NAME_LEN,
                          MAX_ENTRY_SIZE, MAX_VAULT_SIZE, TIER_NAMES, TIER_SAFETY,
                          VAULT_HDR, VAULT_HDR_LEN, VAULT_MAGIC, VAULT_VERSION)
     from .crypto import VaultError, wipe
     from .files import file_lock, readfile, safe_write
-except ImportError:
+else:
     from config import (BLOCK, ENTRY_FORMAT, MAX_ENTRIES, MAX_ENTRY_NAME_LEN,
                         MAX_ENTRY_SIZE, MAX_VAULT_SIZE, TIER_NAMES, TIER_SAFETY,
                         VAULT_HDR, VAULT_HDR_LEN, VAULT_MAGIC, VAULT_VERSION)
@@ -48,9 +48,9 @@ def derive_keys(tier,entry_salt,system_key,pendrive_key):
     ikm_ = ikm(tier,system_key,pendrive_key)
     try:
         info = b"vault-v3|" + TIER_NAMES[tier] + b"|entry"
-        return bytearray(hkdf(entry_salt, info, ikm))
+        return bytearray(hkdf(entry_salt, info, ikm_))
     finally:
-        wipe(ikm)
+        wipe(ikm_)
 
 def pad(data):
     framed = struct.pack(">Q", len(data)) + data
@@ -77,8 +77,8 @@ def validate_entry(name,entry):
         size = len(json.dumps(entry, separators=(",", ":")).encode())
     except (TypeError,ValueError):
         raise VaultError("Invalid entry name") from None
-    if size > MAX_ENTRY_NAME_LEN:
-        raise VaultError("Invalid entry name") from None
+    if size > MAX_ENTRY_SIZE:
+        raise VaultError("Entry is too large") from None
 
 def validate_entries(data):
     if not isinstance(data, dict) or not isinstance(data.get("entries"), dict):
@@ -113,6 +113,7 @@ class Vault:
         self._blobs = dict(blobs or {})
         self._legacy_key = legacy_key
         self._legacy = set(legacy_names)
+        self._closed = False
 
     def names(self):
         return sorted(self._blobs)
@@ -124,17 +125,21 @@ class Vault:
         return len(self._blobs)
 
     def get(self,name):
+        if self._closed:
+            raise VaultError("Vault is closed")
         try:
             blob = self._blobs[name]
         except KeyError:
             raise VaultError("Invalid vault name")
+        key = self._legacy_key if name in self._legacy else self._key
+        return decrypt_entry(name, blob, key)
 
     def put(self,name,entry):
         validate_entry(name,entry)
         if name not in self._blobs and len(self._blobs) >= MAX_ENTRIES:
             raise VaultError("Too many vault entries")
         blob = encrypt_entry(name, entry, self._key)
-        if decrypt_entry(name, entry, self._key) != entry:
+        if decrypt_entry(name, blob, self._key) != entry:
             raise VaultError("Invalid entry name")
 
         self._blobs[name] = blob
@@ -183,12 +188,18 @@ class Vault:
             "entries": self._blobs,
         }
         plaintext = json.dumps(document, separators=(",", ":")).encode()
-        inner = AESGCM(key_a).encrypt(nonce_a, pad(plaintext), header)
-        outer = bindings.crypto_aead_xchacha20poly1305_ietf_encrypt(
-            inner, header, nonce_b, key_b)
-        return header + outer
+        try:
+            inner = AESGCM(key_a).encrypt(nonce_a, pad(plaintext), header)
+            outer = bindings.crypto_aead_xchacha20poly1305_ietf_encrypt(
+                inner, header, nonce_b, key_b)
+            return header + outer
+        finally:
+            wipe(key_a)
+            wipe(key_b)
 
     def close(self):
+        if self._closed:
+            return
         wipe(self._key)
         if self._legacy_key is not None:
             wipe(self._legacy_key)
@@ -196,12 +207,13 @@ class Vault:
 
         self._blobs.clear()
         self._legacy.clear()
+        self._closed = True
 
 def check_blob_map(entries):
     if not isinstance(entries, dict) or len(entries) > MAX_ENTRIES:
         raise VaultError("Too many entries")
     for name,blob in entries.items():
-        validate_entry(name, blob)
+        validate_entry_name(name)
         if not isinstance(blob,str) or len(blob) > MAX_BLOB_LEN:
             raise VaultError("Too many blobs")
 
@@ -219,44 +231,49 @@ def open_blob(blob,tier,system_key,pendrive_key):
         raise VaultError("Wrong Version")
     key_a, key_b = derive_keys(tier, salt, system_key, pendrive_key)
     try:
-        inner = bindings.crypto_aead_xchacha20poly1305_ietf_decrypt(
-            blob[VAULT_HDR_LEN:],header, nonce_b, key_b
-        )
-        padded = AESGCM(key_a).decrypt(nonce_a, inner, header)
-    except (CryptoError,InvalidTag):
-        raise VaultError("Decrypt Failed") from None
-    try:
-        doc = json.loads(unpad(padded))
-    except ValueError:
-        raise VaultError("Corrupted Vault") from None
-
-    if not isinstance(doc, dict) or not isinstance(doc["entries"], dict):
-        raise VaultError("Corrupted Vault")
-
-    fmt = doc.get("format")
-    entries = doc["entries"]
-
-    if fmt == 3:
-        check_blob_map(entries)
         try:
-            entry_salt = base64.b64decode(doc["entry_salt"], validate=True)
-        except (KeyError, TypeError, ValueError, binascii.Error):
-            raise VaultError("Corrupted vault") from None
-        if len(entry_salt) != 32:
-            raise VaultError("Corrupted vault")
-        return Vault(tier, system_key, pendrive_key,
-                           entry_salt=entry_salt, blobs=entries)
-    if fmt == 2:
-        check_blob_map(entries)
-        return Vault(tier, system_key, pendrive_key, blobs=entries,
-                           legacy_key=bytearray(key_a), legacy_names=entries)
-    if fmt is None:
-        validate_entries(doc)
-        sealed = Vault(tier, system_key, pendrive_key)
-        for name, entry in entries.items():
-            sealed.put(name, entry)
-        return sealed
-    raise VaultError("Unsupported vault format")
+            inner = bindings.crypto_aead_xchacha20poly1305_ietf_decrypt(
+                blob[VAULT_HDR_LEN:],header, nonce_b, key_b
+            )
+            padded = AESGCM(key_a).decrypt(nonce_a, inner, header)
+        except (CryptoError,InvalidTag):
+            raise VaultError("Decrypt Failed") from None
+
+        try:
+            doc = json.loads(unpad(padded))
+        except (TypeError, ValueError):
+            raise VaultError("Corrupted Vault") from None
+
+        if not isinstance(doc, dict) or not isinstance(doc.get("entries"), dict):
+            raise VaultError("Corrupted Vault")
+
+        fmt = doc.get("format")
+        entries = doc["entries"]
+
+        if fmt == 3:
+            check_blob_map(entries)
+            try:
+                entry_salt = base64.b64decode(doc["entry_salt"], validate=True)
+            except (KeyError, TypeError, ValueError, binascii.Error):
+                raise VaultError("Corrupted vault") from None
+            if len(entry_salt) != 32:
+                raise VaultError("Corrupted vault")
+            return Vault(tier, system_key, pendrive_key,
+                         entry_salt=entry_salt, blobs=entries)
+        if fmt == 2:
+            check_blob_map(entries)
+            return Vault(tier, system_key, pendrive_key, blobs=entries,
+                         legacy_key=bytearray(key_a), legacy_names=entries)
+        if fmt is None:
+            validate_entries(doc)
+            sealed = Vault(tier, system_key, pendrive_key)
+            for name, entry in entries.items():
+                sealed.put(name, entry)
+            return sealed
+        raise VaultError("Unsupported vault format")
+    finally:
+        wipe(key_a)
+        wipe(key_b)
 
 def encrypt_vault(data,tier,system_key,pendrive_key):
     validate_entries(data)
@@ -293,8 +310,10 @@ def delete(path):
 def read_vault(path,tier,system_key,pendrive_key):
     try:
         blob = _read(path)
-    except VaultError:
+    except FileNotFoundError:
         return Vault(tier,system_key,pendrive_key),None
+    except VaultError:
+        raise
     return open_blob(blob,tier,system_key,pendrive_key),fingerprint(blob)
 
 def load_vault(path,tier,system_key,pendrive_key):

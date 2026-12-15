@@ -1,30 +1,29 @@
 import json
 import secrets
 import struct
-from urllib.parse import parse_qs, urlparse
 
 from nacl import bindings
 
-try:
+if __package__:
     from .config import (EXPORT_HDR, EXPORT_HDR_LEN, EXPORT_MAGIC, EXPORT_VERSION,
                          MAX_VAULT_SIZE)
     from .crypto import VaultError, check_kdf_cons, check_password, wrap_key
     from .files import readfile, safe_write
-    from .password import totp_now
+    from .password import normalize_totp
     from .vault import validate_entries
-except ImportError:
+else:
     from config import (EXPORT_HDR, EXPORT_HDR_LEN, EXPORT_MAGIC, EXPORT_VERSION,
                         MAX_VAULT_SIZE)
     from crypto import VaultError, check_kdf_cons, check_password, wrap_key
     from files import readfile, safe_write
-    from password import totp_now
+    from password import normalize_totp
     from vault import validate_entries
 
 
 def export_entries(store, path, passphrase):
-    try:
+    if __package__:
         from . import crypto
-    except ImportError:
+    else:
         import crypto
 
     check_password(passphrase)
@@ -50,7 +49,7 @@ def read_export(path, passphrase):
     magic, ver, ops, mem = struct.unpack(EXPORT_HDR, blob[:EXPORT_HDR_LEN])
     if magic != EXPORT_MAGIC or ver != EXPORT_VERSION:
         raise VaultError("Not a valid export file")
-        check_kdf_params(ops, mem)
+    check_kdf_cons(ops, mem)
     off = EXPORT_HDR_LEN
     salt, nonce = blob[off : off + 16], blob[off + 16 : off + 40]
     header = blob[: off + 40]
@@ -70,13 +69,10 @@ def read_export(path, passphrase):
 def clean_totp(value):
     if not value:
         return None
-    if value.lower().startswith("otpauth://"):
-        value = (parse_qs(urlparse(value).query).get("secret") or [""])[0]
     try:
-        totp_now(value)
+        return normalize_totp(value)
     except ValueError:
         return None
-    return value
 
 
 def merge(store, entries, overwrite):

@@ -4,11 +4,14 @@ import threading
 import time
 from contextlib import contextmanager
 
-from config import LOCK_TIMEOUT
+if __package__:
+    from .config import LOCK_TIMEOUT
+else:
+    from config import LOCK_TIMEOUT
 
 guard = threading.Lock()
 locks:dict[str,threading.RLock] = {}
-held:dict[str,list] = {} # key : [fd,count]
+held:dict[str,list] = {}
 
 if os.name == "nt":
     import msvcrt
