@@ -59,8 +59,11 @@ else:
 
 UNKNOWNVAL = object()
 MAX_BLOB_LEN = (12 + MAX_ENTRY_SIZE + 16) * 4 // 3 + 8
-ENTRY_KEYS = frozenset({"user", "password", "modified", "history", "totp", "notes"})
+ENTRY_KEYS = frozenset(
+    {"user", "password", "modified", "history", "totp", "totp_config", "notes"}
+)
 HISTORY_KEYS = frozenset({"password", "changed"})
+TOTP_CONFIG_KEYS = frozenset({"digits", "period", "algorithm", "account", "issuer"})
 POLICY_KEYS = frozenset(
     {
         "secret",
@@ -240,6 +243,25 @@ def validate_entry(name, entry):
             not isinstance(entry["totp"], str) or not entry["totp"]
         ):
             raise VaultError("Invalid entry schema")
+        if "totp_config" in entry:
+            config = entry["totp_config"]
+            if "totp" not in entry or not isinstance(config, dict):
+                raise VaultError("Invalid entry schema")
+            if set(config) - TOTP_CONFIG_KEYS:
+                raise VaultError("Invalid entry schema")
+            if not _is_int(config.get("digits")) or config["digits"] not in (6, 8):
+                raise VaultError("Invalid entry schema")
+            if not _is_int(config.get("period")) or config["period"] <= 0:
+                raise VaultError("Invalid entry schema")
+            if not isinstance(config.get("algorithm"), str) or config[
+                "algorithm"
+            ].upper() not in {"SHA1", "SHA256", "SHA512"}:
+                raise VaultError("Invalid entry schema")
+            for key in ("account", "issuer"):
+                if key in config and (
+                    not isinstance(config[key], str) or not config[key]
+                ):
+                    raise VaultError("Invalid entry schema")
         if "modified" in entry and (
             not _is_int(entry["modified"]) or entry["modified"] < 0
         ):

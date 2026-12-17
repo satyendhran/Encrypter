@@ -29,12 +29,19 @@ if __package__:
     from .crypto import wipe
     from .files import file_lock, readfile, safe_write
     from .password import (
+        LocalTOTPBackend,
+        PyOTPBackend,
+        TOTPBackend,
         gen_pass,
         generate_totp_secret,
+        get_totp_backend,
         normalize_totp,
         parse_totp_uri,
+        set_totp_backend,
         totp_now,
+        totp_settings,
         totp_uri,
+        totp_verify,
     )
     from .portable import export_entries, import_entries, import_json
     from .vault import (
@@ -70,12 +77,19 @@ else:
     from crypto import wipe
     from files import file_lock, readfile, safe_write
     from password import (
+        LocalTOTPBackend,
+        PyOTPBackend,
+        TOTPBackend,
         gen_pass,
         generate_totp_secret,
+        get_totp_backend,
         normalize_totp,
         parse_totp_uri,
+        set_totp_backend,
         totp_now,
+        totp_settings,
         totp_uri,
+        totp_verify,
     )
     from portable import export_entries, import_entries, import_json
     from vault import (
@@ -343,6 +357,25 @@ def _totp_settings(secret_or_uri):
     return normalize_totp(secret_or_uri), 6, 30, "SHA1", None, None
 
 
+def _entry_totp_settings(entry):
+    secret = entry.get("totp")
+    if not secret:
+        return None
+    config = entry.get("totp_config") or {}
+    try:
+        return totp_settings({"secret": secret, **config})
+    except (TypeError, ValueError) as exc:
+        raise VaultError("Invalid entry TOTP settings") from exc
+
+
+def _stored_totp_config(settings):
+    return {
+        key: settings[key]
+        for key in ("digits", "period", "algorithm", "account", "issuer")
+        if settings.get(key) is not None
+    }
+
+
 def configure_safety_totp(
     path,
     system_key,
@@ -592,29 +625,35 @@ class StoreVault:
             totp = None
         elif totp is not None:
             try:
-                totp = normalize_totp(totp)
-            except ValueError as exc:
+                parsed_totp = totp_settings(totp)
+            except (TypeError, ValueError) as exc:
                 raise VaultError(str(exc)) from None
         previous = sealed.get(name) if name in sealed else {}
-        effective_totp = (
-            None
-            if totp_cleared
-            else (totp if totp is not None else previous.get("totp"))
-        )
+        if totp_cleared:
+            effective_totp = None
+            effective_totp_settings = None
+        elif totp is not None:
+            effective_totp_settings = parsed_totp
+            effective_totp = parsed_totp["secret"]
+        else:
+            effective_totp_settings = _entry_totp_settings(previous)
+            effective_totp = (
+                effective_totp_settings["secret"]
+                if effective_totp_settings is not None
+                else None
+            )
         if self.tier in TOTP_TIERS and not effective_totp:
             raise VaultError("Safety entries require a TOTP secret")
         if totp_code is not None:
             if not effective_totp:
                 raise VaultError("A TOTP secret is required")
-            step_now = int(time.time()) // 30
             try:
-                matched = any(
-                    hmac.compare_digest(
-                        str(totp_code), totp_now(effective_totp, at=step * 30)
-                    )
-                    for step in (step_now, step_now - 1)
+                matched = totp_verify(
+                    effective_totp_settings,
+                    totp_code,
+                    valid_window=1,
                 )
-            except ValueError as exc:
+            except (TypeError, ValueError) as exc:
                 raise VaultError(str(exc)) from None
             if not matched:
                 raise VaultError("Invalid TOTP code")
@@ -632,6 +671,7 @@ class StoreVault:
         }
         if effective_totp:
             entry["totp"] = effective_totp
+            entry["totp_config"] = _stored_totp_config(effective_totp_settings)
         notes_val = previous.get("notes") if notes is None else notes
         if notes_val:
             entry["notes"] = notes_val
@@ -640,29 +680,25 @@ class StoreVault:
 
     def current_totp(self, name, at=None):
         entry = self.get(name)
-        secret = entry.get("totp")
-        if not secret:
+        settings = _entry_totp_settings(entry)
+        if settings is None:
             raise VaultError("Entry has no TOTP secret")
         try:
-            return totp_now(secret, at=at)
-        except ValueError as exc:
+            return totp_now(settings, at=at)
+        except (TypeError, ValueError) as exc:
             raise VaultError(str(exc)) from None
 
     def verify_totp(self, name, code, at=None):
         self._ensure_open()
         entry = self.get(name)
-        secret = entry.get("totp")
-        if not secret:
+        settings = _entry_totp_settings(entry)
+        if settings is None:
             return False
         try:
             if at is not None:
-                return hmac.compare_digest(str(code), totp_now(secret, at=at))
-            step_now = int(time.time()) // 30
-            return any(
-                hmac.compare_digest(str(code), totp_now(secret, at=step * 30))
-                for step in (step_now, step_now - 1)
-            )
-        except ValueError:
+                return totp_verify(settings, code, at=at, valid_window=0)
+            return totp_verify(settings, code, valid_window=1)
+        except (TypeError, ValueError):
             return False
 
     def remove(self, name):
@@ -880,6 +916,9 @@ def rotate_keys(
 __all__ = [
     "VaultError",
     "StoreVault",
+    "TOTPBackend",
+    "LocalTOTPBackend",
+    "PyOTPBackend",
     "TIER_NORMAL",
     "TIER_SAFETY",
     "TIER_CONFIDENTIAL",
@@ -901,8 +940,12 @@ __all__ = [
     "restore_backup",
     "rotate_keys",
     "setup_safety_totp",
+    "set_totp_backend",
+    "get_totp_backend",
+    "totp_settings",
     "totp_now",
     "totp_uri",
+    "totp_verify",
     "unlock_key",
     "update_vault",
     "verify_safety_totp",
