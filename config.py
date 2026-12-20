@@ -45,3 +45,30 @@ EXPORT_MAGIC = b"8G3zM5nA"
 EXPORT_VERSION = 1
 EXPORT_HDR = ">8sBQQ"
 EXPORT_HDR_LEN = struct.calcsize(EXPORT_HDR)
+
+
+# Version 2 container and KDF policy.
+V2_MAGIC = "ENCRYPTER2"
+V2_VERSION = 2
+V2_SUITE = "aes256-gcm-xchacha20-poly1305-combiner-v1"
+V2_KEY_SIZE = 32
+V2_MAX_SIZE = MAX_VAULT_SIZE
+V2_MIN_MEMORY = 64 * 1024 * 1024
+V2_DEFAULT_MEMORY = 128 * 1024 * 1024
+V2_MAX_MEMORY = 512 * 1024 * 1024
+
+
+class VaultError(Exception):
+    pass
+
+
+class AuthenticationError(VaultError):
+    pass
+
+
+class FormatError(VaultError):
+    pass
+
+
+class FactorUnavailable(VaultError):
+    pass
