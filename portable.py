@@ -14,7 +14,7 @@ if __package__:
     )
     from .crypto import VaultError, check_kdf_cons, check_password, wrap_key
     from .files import readfile, safe_write
-    from .password import normalize_totp
+    from .password import totp_settings
     from .vault import validate_entries
 else:
     from config import (
@@ -26,7 +26,7 @@ else:
     )
     from crypto import VaultError, check_kdf_cons, check_password, wrap_key
     from files import readfile, safe_write
-    from password import normalize_totp
+    from password import totp_settings
     from vault import validate_entries
 
 
@@ -83,12 +83,15 @@ def read_export(path, passphrase):
     return data
 
 
-def clean_totp(value):
+def clean_totp(value, config=None):
     if not value:
         return None
     try:
-        return normalize_totp(value)
-    except ValueError:
+        settings = {"secret": value}
+        if isinstance(config, dict):
+            settings.update(config)
+        return totp_settings(settings)
+    except (TypeError, ValueError):
         return None
 
 
@@ -102,7 +105,7 @@ def merge(store, entries, overwrite):
             name,
             entry.get("user", ""),
             entry.get("password", ""),
-            totp=clean_totp(entry.get("totp")),
+            totp=clean_totp(entry.get("totp"), entry.get("totp_config")),
             notes=entry.get("notes"),
         )
         added += 1

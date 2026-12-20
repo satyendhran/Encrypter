@@ -1,11 +1,22 @@
 import base64
+import binascii
 import ctypes
 import gc
 import hashlib
 import hmac
+import json
 import os
 import secrets
 import struct
+import sys
+import unicodedata
+from dataclasses import dataclass
+from pathlib import Path
+
+from cryptography.exceptions import InvalidTag
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+from cryptography.hazmat.primitives.hashes import SHA256
+from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 
 from nacl import bindings, pwhash
 from nacl.exceptions import CryptoError
@@ -24,7 +35,8 @@ if __package__:
         MIN_PW_LEN,
         MIN_PW_UNIQUE,
     )
-    from .files import file_lock, readfile, safe_write
+    from .config import VaultError, AuthenticationError, FormatError, FactorUnavailable, V2_MAX_SIZE, V2_KEY_SIZE, V2_SUITE, V2_MIN_MEMORY, V2_DEFAULT_MEMORY, V2_MAX_MEMORY, MAX_ENTRY_SIZE, MAX_ENTRIES
+    from .files import file_lock, readfile, safe_write, read, write
 else:
     from config import (
         KEY_BLOB_LEN,
@@ -39,14 +51,11 @@ else:
         MIN_PW_LEN,
         MIN_PW_UNIQUE,
     )
-    from files import file_lock, readfile, safe_write
+    from config import VaultError, AuthenticationError, FormatError, FactorUnavailable, V2_MAX_SIZE, V2_KEY_SIZE, V2_SUITE, V2_MIN_MEMORY, V2_DEFAULT_MEMORY, V2_MAX_MEMORY, MAX_ENTRY_SIZE, MAX_ENTRIES
+    from files import file_lock, readfile, safe_write, read, write
 
 KDF_OPS = pwhash.argon2id.OPSLIMIT_MODERATE
 KDF_MEM = pwhash.argon2id.MEMLIMIT_MODERATE
-
-
-class VaultError(Exception):
-    pass
 
 
 def wipe(buffer):
@@ -221,3 +230,192 @@ def key_from_recovery(path, label, code, new_password):
     if not hmac.compare_digest(checksum, recovery_check(label, raw)):
         raise VaultError("Invalid recovery code")
     create_key(path, label, new_password, raw=raw)
+
+
+MAX_SIZE = V2_MAX_SIZE
+MAX_RECORD = MAX_ENTRY_SIZE
+MAX_ITEMS = MAX_ENTRIES
+KEY_SIZE = V2_KEY_SIZE
+SUITE = V2_SUITE
+DEFAULT_MEMORY = V2_DEFAULT_MEMORY
+MIN_MEMORY = V2_MIN_MEMORY
+MAX_MEMORY = V2_MAX_MEMORY
+
+
+def encode(data):
+    return base64.b64encode(data).decode("ascii")
+
+
+def decode(value, size=None, maximum=MAX_SIZE):
+    if not isinstance(value, str) or len(value) > (maximum + 2) // 3 * 4:
+        raise FormatError("Invalid encoded data")
+    try:
+        data = base64.b64decode(value, validate=True)
+    except (ValueError, binascii.Error):
+        raise FormatError("Invalid encoded data") from None
+    if len(data) > maximum or (size is not None and len(data) != size):
+        raise FormatError("Invalid data length")
+    return data
+
+
+def random_key():
+    return secrets.token_bytes(KEY_SIZE)
+
+
+def identifier():
+    return secrets.token_hex(16)
+
+
+def canonical(data):
+    try:
+        return json.dumps(data, ensure_ascii=False, sort_keys=True,
+                          separators=(",", ":"), allow_nan=False).encode("utf-8")
+    except (TypeError, ValueError, UnicodeError, RecursionError):
+        raise FormatError("Invalid document") from None
+
+
+def _unique_pairs(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise FormatError("Duplicate field")
+        result[key] = value
+    return result
+
+
+def parse(data, maximum=MAX_SIZE):
+    if len(data) > maximum:
+        raise FormatError("Document is too large")
+    try:
+        return json.loads(data, object_pairs_hook=_unique_pairs,
+                          parse_constant=lambda _: (_ for _ in ()).throw(FormatError("Invalid number")))
+    except (ValueError, UnicodeError, RecursionError):
+        raise FormatError("Invalid document") from None
+
+
+def fields(value, required):
+    if not isinstance(value, dict) or set(value) != set(required):
+        raise FormatError("Invalid fields")
+
+
+def password_check(password):
+    if not isinstance(password, str):
+        raise VaultError("Passphrase must be text")
+    normalized = unicodedata.normalize("NFC", password)
+    if len(normalized) < 16 or len(normalized.encode("utf-8")) > 1024:
+        raise VaultError("Use a passphrase of at least 16 characters")
+    if len(set(normalized)) < 6 or normalized.casefold() in {
+        "passwordpassword", "1234567890123456", "abcdefghijklmnop",
+        "abcdefabcdefabcdef", "password12345678",
+    }:
+        raise VaultError("Choose a less predictable passphrase")
+
+
+def new_kdf(memory=DEFAULT_MEMORY, iterations=3):
+    result = {"algorithm": "argon2id13", "salt": encode(secrets.token_bytes(16)),
+              "memory": memory, "iterations": iterations}
+    validate_kdf(result)
+    return result
+
+
+def validate_kdf(params):
+    fields(params, ("algorithm", "salt", "memory", "iterations"))
+    if params["algorithm"] != "argon2id13":
+        raise FormatError("Unsupported KDF")
+    if type(params["memory"]) is not int or not MIN_MEMORY <= params["memory"] <= MAX_MEMORY:
+        raise FormatError("Invalid KDF memory")
+    if type(params["iterations"]) is not int or not 2 <= params["iterations"] <= 6:
+        raise FormatError("Invalid KDF iterations")
+    decode(params["salt"], 16)
+
+
+def derive_password(password, params):
+    validate_kdf(params)
+    if not isinstance(password, str):
+        raise AuthenticationError("Invalid passphrase")
+    text = unicodedata.normalize("NFC", password).encode("utf-8")
+    if not text or len(text) > 1024:
+        raise AuthenticationError("Invalid passphrase")
+    try:
+        return pwhash.argon2id.kdf(KEY_SIZE, text, decode(params["salt"], 16),
+                                 opslimit=params["iterations"], memlimit=params["memory"])
+    except (ValueError, RuntimeError):
+        raise VaultError("Unable to derive key") from None
+
+
+def _expand(key, salt, label, length=32):
+    return HKDF(algorithm=SHA256(), length=length, salt=salt, info=label).derive(key)
+
+
+def factor_keys(parts, context):
+    if not parts or any(len(x) != KEY_SIZE for x in parts):
+        raise AuthenticationError("Required factor missing")
+    salt = hashlib.sha256(context).digest()
+    material = b"".join(parts)
+    return (_expand(material, salt, b"encrypter2/slot/aes"),
+            _expand(material, salt, b"encrypter2/slot/xchacha"))
+
+
+def pair():
+    return random_key(), random_key()
+
+
+def _record_keys(keys, context):
+    if len(keys) != 2 or any(len(key) != KEY_SIZE for key in keys):
+        raise AuthenticationError("Invalid keys")
+    return (_expand(keys[0], context, b"encrypter2/record/aes"),
+            _expand(keys[1], context, b"encrypter2/record/xchacha"))
+
+
+def seal(data, keys, aad):
+    """Nested AEAD and an additional AES authentication operation.
+
+    Each envelope derives fresh invocation keys from a random context.
+    The two AES calls use distinct nonces with the same invocation key.
+    """
+    if len(data) > MAX_SIZE:
+        raise FormatError("Payload too large")
+    context = random_key()
+    a, b = _record_keys(keys, context)
+    aes = AESGCM(a)
+    nonce0 = bytes(12)
+    nonce1 = bytes(11) + b"\x01"
+    outer_nonce = bytes(24)
+    associated = context + aad
+    inner = aes.encrypt(nonce0, data, b"")
+    outer = bindings.crypto_aead_xchacha20poly1305_ietf_encrypt(
+        inner, associated, outer_nonce, b)
+    tag = aes.encrypt(nonce1, b"", outer + associated)
+    return encode(context + outer + tag)
+
+
+def unseal(envelope, keys, aad, maximum=MAX_SIZE):
+    raw = decode(envelope, maximum=maximum + 80)
+    if not 80 <= len(raw) <= maximum + 80:
+        raise FormatError("Invalid encrypted envelope")
+    context, outer, tag = raw[:32], raw[32:-16], raw[-16:]
+    a, b = _record_keys(keys, context)
+    aes = AESGCM(a)
+    associated = context + aad
+    try:
+        inner = bindings.crypto_aead_xchacha20poly1305_ietf_decrypt(
+            outer, associated, bytes(24), b)
+        plaintext = aes.decrypt(bytes(12), inner, b"")
+        aes.decrypt(bytes(11) + b"\x01", tag, outer + associated)
+        return plaintext
+    except (CryptoError, InvalidTag, ValueError):
+        raise AuthenticationError("Authentication failed") from None
+
+
+def digest(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def equal(first, second):
+    return hmac.compare_digest(first, second)
+
+
+def recovery_secret():
+    return encode(random_key())
+
+

@@ -3,11 +3,12 @@ import secrets
 import threading
 import time
 from contextlib import contextmanager
+from pathlib import Path
 
 if __package__:
-    from .config import LOCK_TIMEOUT
+    from .config import LOCK_TIMEOUT, V2_MAX_SIZE, FormatError, VaultError
 else:
-    from config import LOCK_TIMEOUT
+    from config import LOCK_TIMEOUT, V2_MAX_SIZE, FormatError, VaultError
 
 guard = threading.Lock()
 locks: dict[str, threading.RLock] = {}
@@ -120,3 +121,35 @@ def readfile(path, max_size=None):
     if max_size is not None and len(data) > max_size:
         raise ValueError("File too large")
     return data
+
+
+MAX_CONTAINER = V2_MAX_SIZE * 2
+
+
+def read(path, limit=MAX_CONTAINER):
+    with Path(path).open("rb") as stream:
+        data = stream.read(limit + 1)
+    if len(data) > limit:
+        raise FormatError("File too large")
+    return data
+
+
+def write(path, data, limit=MAX_CONTAINER, replace=True):
+    if len(data) > limit:
+        raise FormatError("File too large")
+    path = Path(path)
+    if not path.parent.is_dir():
+        raise VaultError("Destination directory does not exist")
+    with file_lock(str(path)):
+        if not replace and path.exists():
+            raise VaultError("File already exists")
+        safe_write(str(path), data)
+        if read(path, limit) != data:
+            raise VaultError("File verification failed")
+
+
+def remove(path):
+    try:
+        os.unlink(path)
+    except FileNotFoundError:
+        pass
