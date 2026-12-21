@@ -419,3 +419,353 @@ def recovery_secret():
     return encode(random_key())
 
 
+SERVICE = "Encrypter.2"
+
+
+def _name(value):
+    if not isinstance(value, str) or len(value) != 32:
+        raise FormatError("Invalid vault ID")
+    try:
+        bytes.fromhex(value)
+    except ValueError:
+        raise FormatError("Invalid vault ID") from None
+    return value
+
+
+class WindowsProtection:
+    def __init__(self):
+        self.root = Path(os.environ.get("LOCALAPPDATA", Path.home())) / SERVICE
+
+    @staticmethod
+    def _dpapi(data, protect):
+        from ctypes import wintypes
+
+        class Blob(ctypes.Structure):
+            _fields_ = [("size", wintypes.DWORD),
+                        ("data", ctypes.POINTER(ctypes.c_ubyte))]
+
+        source = (ctypes.c_ubyte * len(data)).from_buffer_copy(data)
+        incoming = Blob(len(data), source)
+        outgoing = Blob()
+        crypt = ctypes.WinDLL("crypt32", use_last_error=True)
+        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel.LocalFree.argtypes = [ctypes.c_void_p]
+        kernel.LocalFree.restype = ctypes.c_void_p
+        args = [ctypes.byref(incoming), None, None, None, None, 1,
+                ctypes.byref(outgoing)]
+        operation = crypt.CryptProtectData if protect else crypt.CryptUnprotectData
+        operation.restype = wintypes.BOOL
+        try:
+            if not operation(*args):
+                raise FactorUnavailable("Windows user protection unavailable")
+            return ctypes.string_at(outgoing.data, outgoing.size)
+        finally:
+            ctypes.memset(source, 0, len(data))
+            if outgoing.data:
+                ctypes.memset(outgoing.data, 0, outgoing.size)
+                kernel.LocalFree(outgoing.data)
+
+    def put(self, name, data):
+        self.root.mkdir(parents=True, exist_ok=True)
+        write(self.root / name, self._dpapi(data, True), limit=65536)
+
+    def get(self, name):
+        try:
+            return self._dpapi(read(self.root / name, 65536), False)
+        except FileNotFoundError:
+            raise FactorUnavailable("Enrolled computer state is missing") from None
+
+
+class KeychainProtection:
+    def __init__(self):
+        try:
+            if sys.platform == "darwin":
+                from keyring.backends.macOS import Keyring
+            elif sys.platform.startswith("linux"):
+                from keyring.backends.SecretService import Keyring
+            else:
+                raise ImportError
+            self.backend = Keyring()
+            if self.backend.priority <= 0:
+                raise RuntimeError
+        except (ImportError, RuntimeError):
+            raise FactorUnavailable("Install keyring and configure a secure OS key store") from None
+
+    def put(self, name, data):
+        self.backend.set_password(SERVICE, name, encode(data))
+
+    def get(self, name):
+        value = self.backend.get_password(SERVICE, name)
+        if value is None:
+            raise FactorUnavailable("Enrolled computer state is missing")
+        return decode(value, maximum=65536)
+
+
+class WindowsTPM:
+    """Uses the Windows Platform Crypto Provider, never the software KSP."""
+    def __init__(self):
+        if sys.platform != "win32":
+            raise FactorUnavailable("TPM protection is not available on this platform")
+        from ctypes import wintypes
+        self.api = ctypes.WinDLL("ncrypt")
+        handle = ctypes.c_void_p
+        pointer = ctypes.POINTER(handle)
+        p = ctypes.c_void_p
+        d = wintypes.DWORD
+        s = wintypes.LPCWSTR
+        signatures = {
+            "NCryptOpenStorageProvider": [pointer, s, d],
+            "NCryptCreatePersistedKey": [handle, pointer, s, s, d, d],
+            "NCryptOpenKey": [handle, pointer, s, d, d],
+            "NCryptFinalizeKey": [handle, d],
+            "NCryptFreeObject": [handle],
+            "NCryptSetProperty": [handle, s, p, d, d],
+            "NCryptGetProperty": [handle, s, p, d, ctypes.POINTER(d), d],
+            "NCryptEncrypt": [handle, p, d, p, p, d, ctypes.POINTER(d), d],
+            "NCryptDecrypt": [handle, p, d, p, p, d, ctypes.POINTER(d), d],
+        }
+        for name, args in signatures.items():
+            method = getattr(self.api, name)
+            method.argtypes = args
+            method.restype = ctypes.c_long
+
+    def _call(self, name, *args):
+        status = getattr(self.api, name)(*args)
+        if status:
+            raise FactorUnavailable(f"TPM operation failed ({status & 0xffffffff:08x})")
+
+    def _transform(self, name, data, create):
+        class Padding(ctypes.Structure):
+            _fields_ = [("algorithm", ctypes.c_wchar_p),
+                        ("label", ctypes.c_void_p), ("length", ctypes.c_ulong)]
+
+        provider = ctypes.c_void_p()
+        key = ctypes.c_void_p()
+        self._call("NCryptOpenStorageProvider", ctypes.byref(provider),
+                   "Microsoft Platform Crypto Provider", 0)
+        try:
+            impl, size = ctypes.c_ulong(), ctypes.c_ulong()
+            self._call("NCryptGetProperty", provider, "Impl Type",
+                       ctypes.byref(impl), ctypes.sizeof(impl), ctypes.byref(size), 0)
+            if not impl.value & 1:
+                raise FactorUnavailable("Hardware-backed provider required")
+            if create:
+                self._call("NCryptCreatePersistedKey", provider, ctypes.byref(key),
+                           "RSA", name, 0, 0)
+                length, flags = ctypes.c_ulong(2048), ctypes.c_ulong(0)
+                self._call("NCryptSetProperty", key, "Length", ctypes.byref(length), 4, 0)
+                self._call("NCryptSetProperty", key, "Export Policy", ctypes.byref(flags), 4, 0)
+                self._call("NCryptFinalizeKey", key, 0)
+            else:
+                self._call("NCryptOpenKey", provider, ctypes.byref(key), name, 0, 0)
+            policy = ctypes.c_ulong()
+            self._call("NCryptGetProperty", key, "Export Policy",
+                       ctypes.byref(policy), 4, ctypes.byref(size), 0)
+            if policy.value:
+                raise FactorUnavailable("Exportable TPM key rejected")
+            operation = "NCryptEncrypt" if create else "NCryptDecrypt"
+            source = ctypes.create_string_buffer(data)
+            padding = Padding("SHA256", None, 0)
+            output = ctypes.create_string_buffer(4096)
+            self._call(operation, key, source, len(data), ctypes.byref(padding),
+                       output, len(output), ctypes.byref(size), 4)
+            return output.raw[:size.value]
+        finally:
+            if key:
+                self.api.NCryptFreeObject(key)
+            self.api.NCryptFreeObject(provider)
+
+    def create(self, name, secret):
+        return self._transform(name, secret, True)
+
+    def open(self, name, envelope):
+        return self._transform(name, envelope, False)
+
+
+class LinuxTPM:
+    """Seal a device contribution to the TPM resource manager on Linux."""
+
+    def _operate(self, name, data, create):
+        try:
+            from tpm2_pytss import (
+                ESAPI, ESYS_TR, TPM2_ALG, TPM2_SE, TPMA_OBJECT, TPMA_SESSION,
+                TPM2B_PRIVATE, TPM2B_PUBLIC, TPM2B_SENSITIVE_CREATE,
+            )
+        except ImportError:
+            raise FactorUnavailable("Install tpm2-pytss for Linux TPM support") from None
+        if not Path("/dev/tpmrm0").is_char_device():
+            raise FactorUnavailable("Linux TPM resource manager is unavailable")
+        try:
+            with ESAPI("device:/dev/tpmrm0") as tpm:
+                parent, session, child = None, None, None
+                try:
+                    parent, _, _, _, _ = tpm.create_primary(None, "rsa2048")
+                    session = tpm.start_auth_session(
+                        parent, ESYS_TR.NONE, TPM2_SE.HMAC, "aes128cfb", TPM2_ALG.SHA256
+                    )
+                    required = TPMA_OBJECT.FIXEDTPM | TPMA_OBJECT.FIXEDPARENT
+                    if create:
+                        tpm.trsess_set_attributes(session, TPMA_SESSION.DECRYPT | TPMA_SESSION.CONTINUESESSION)
+                        sensitive = TPM2B_SENSITIVE_CREATE()
+                        sensitive.sensitive.data = data
+                        template = TPM2B_PUBLIC.parse(
+                            "keyedhash", objectAttributes=required | TPMA_OBJECT.USERWITHAUTH
+                        )
+                        private, public, _, _, _ = tpm.create(
+                            parent, sensitive, template, session1=session
+                        )
+                        if public.publicArea.objectAttributes & required != required:
+                            raise FactorUnavailable("TPM object is not device-bound")
+                        return canonical({"provider": "linux-tpm2", "name": name,
+                                          "public": encode(public.marshal()),
+                                          "private": encode(private.marshal())})
+                    envelope = parse(data, 16384)
+                    fields(envelope, ("provider", "name", "public", "private"))
+                    if envelope["provider"] != "linux-tpm2" or envelope["name"] != name:
+                        raise FactorUnavailable("TPM object belongs to another device entry")
+                    public_data = decode(envelope["public"], maximum=4096)
+                    private_data = decode(envelope["private"], maximum=4096)
+                    public, used = TPM2B_PUBLIC.unmarshal(public_data)
+                    private, private_used = TPM2B_PRIVATE.unmarshal(private_data)
+                    if (used != len(public_data) or private_used != len(private_data)
+                            or public.publicArea.type != TPM2_ALG.KEYEDHASH
+                            or public.publicArea.objectAttributes & required != required):
+                        raise FactorUnavailable("Invalid device-bound TPM object")
+                    child = tpm.load(parent, private, public)
+                    tpm.trsess_set_attributes(session, TPMA_SESSION.ENCRYPT | TPMA_SESSION.CONTINUESESSION)
+                    return bytes(tpm.unseal(child, session1=session))
+                finally:
+                    for handle in (child, session, parent):
+                        if handle is not None:
+                            try:
+                                tpm.flush_context(handle)
+                            except Exception:
+                                pass
+        except (FactorUnavailable, FormatError):
+            raise
+        except Exception as exc:
+            raise FactorUnavailable("Linux TPM operation failed") from exc
+
+    def create(self, name, secret):
+        return self._operate(name, secret, True)
+
+    def open(self, name, envelope):
+        return self._operate(name, envelope, False)
+
+
+class MacSecureEnclave:
+    """Uses the Security framework's non-exportable Secure Enclave key."""
+
+    def __init__(self):
+        try:
+            import Security
+        except ImportError:
+            raise FactorUnavailable("Install pyobjc-framework-Security for Secure Enclave support") from None
+        self.security = Security
+
+    def _key(self, name, create):
+        s = self.security
+        tag = name.encode("utf-8")
+        if create:
+            access, error = s.SecAccessControlCreateWithFlags(
+                None, s.kSecAttrAccessibleWhenUnlockedThisDeviceOnly,
+                s.kSecAccessControlPrivateKeyUsage, None
+            )
+            if error is not None or access is None:
+                raise FactorUnavailable("Secure Enclave access control is unavailable")
+            key, error = s.SecKeyCreateRandomKey({
+                s.kSecAttrTokenID: s.kSecAttrTokenIDSecureEnclave,
+                s.kSecAttrKeyType: s.kSecAttrKeyTypeECSECPrimeRandom,
+                s.kSecAttrKeySizeInBits: 256,
+                s.kSecPrivateKeyAttrs: {s.kSecAttrIsPermanent: True,
+                                       s.kSecAttrApplicationTag: tag,
+                                       s.kSecAttrAccessControl: access},
+            }, None)
+            if error is not None or key is None:
+                raise FactorUnavailable("Secure Enclave key creation failed")
+        else:
+            status, key = s.SecItemCopyMatching({
+                s.kSecClass: s.kSecClassKey, s.kSecAttrApplicationTag: tag,
+                s.kSecAttrKeyType: s.kSecAttrKeyTypeECSECPrimeRandom,
+                s.kSecAttrKeyClass: s.kSecAttrKeyClassPrivate,
+                s.kSecReturnRef: True,
+            }, None)
+            if status != 0 or key is None:
+                raise FactorUnavailable("Secure Enclave key is missing")
+        attributes = s.SecKeyCopyAttributes(key)
+        if attributes.get(s.kSecAttrTokenID) != s.kSecAttrTokenIDSecureEnclave:
+            raise FactorUnavailable("Hardware-backed Secure Enclave key required")
+        return key
+
+    def create(self, name, secret):
+        s = self.security
+        key = s.SecKeyCopyPublicKey(self._key(name, True))
+        algorithm = s.kSecKeyAlgorithmECIESEncryptionCofactorX963SHA256AESGCM
+        if not s.SecKeyIsAlgorithmSupported(key, s.kSecKeyOperationTypeEncrypt, algorithm):
+            raise FactorUnavailable("Secure Enclave encryption is unavailable")
+        encrypted, error = s.SecKeyCreateEncryptedData(key, algorithm, secret, None)
+        if error is not None or encrypted is None:
+            raise FactorUnavailable("Secure Enclave encryption failed")
+        return bytes(encrypted)
+
+    def open(self, name, envelope):
+        s = self.security
+        key = self._key(name, False)
+        algorithm = s.kSecKeyAlgorithmECIESEncryptionCofactorX963SHA256AESGCM
+        if not s.SecKeyIsAlgorithmSupported(key, s.kSecKeyOperationTypeDecrypt, algorithm):
+            raise FactorUnavailable("Secure Enclave decryption is unavailable")
+        secret, error = s.SecKeyCreateDecryptedData(key, algorithm, envelope, None)
+        if error is not None or secret is None:
+            raise FactorUnavailable("Secure Enclave decryption failed")
+        return bytes(secret)
+
+
+def hardware_provider():
+    if sys.platform == "win32":
+        return WindowsTPM()
+    if sys.platform == "darwin":
+        return MacSecureEnclave()
+    if sys.platform.startswith("linux"):
+        return LinuxTPM()
+    raise FactorUnavailable("No supported hardware protection on this platform")
+
+
+class DeviceProvider:
+    def __init__(self):
+        self.store = WindowsProtection() if sys.platform == "win32" else KeychainProtection()
+
+    def create(self, vault_id, tier):
+        vault_id = _name(vault_id)
+        secret = random_key()
+        if tier == "confidential":
+            name = SERVICE + "." + vault_id
+            protected = hardware_provider().create(name, secret)
+            self.store.put(vault_id + ".device", protected)
+            self.store.put(vault_id + ".attempts", b'{"failures":0,"until":0}')
+            return secret
+        self.store.put(vault_id + ".device", secret)
+        self.store.put(vault_id + ".attempts", b'{"failures":0,"until":0}')
+        return secret
+
+    def open(self, vault_id, tier):
+        vault_id = _name(vault_id)
+        protected = self.store.get(vault_id + ".device")
+        secret = (hardware_provider().open(SERVICE + "." + vault_id, protected)
+                  if tier == "confidential" else protected)
+        if len(secret) != 32:
+            raise FactorUnavailable("Invalid computer key")
+        return secret
+
+    def set_anchor(self, vault_id, data):
+        self.store.put(_name(vault_id) + ".anchor", data)
+
+    def get_anchor(self, vault_id):
+        return self.store.get(_name(vault_id) + ".anchor")
+
+    def set_attempts(self, vault_id, data):
+        self.store.put(_name(vault_id) + ".attempts", data)
+
+    def get_attempts(self, vault_id):
+        return self.store.get(_name(vault_id) + ".attempts")
+
+
