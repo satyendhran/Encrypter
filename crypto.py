@@ -769,3 +769,147 @@ class DeviceProvider:
         return self.store.get(_name(vault_id) + ".attempts")
 
 
+KEYFILE_LIMIT = 16384
+KEYFILE_MAGIC = "ENCRYPTER2-KEY"
+
+
+@dataclass(frozen=True)
+class Factor:
+    descriptor: dict
+    secret: bytes
+    source: str | bytes | None = None
+
+    def __post_init__(self):
+        if len(self.secret) != 32:
+            raise FormatError("Invalid external key")
+        if self.descriptor.get("kind") not in ("pendrive", "fido2"):
+            raise FormatError("Invalid external key type")
+
+
+def create_pendrive(path, passphrase):
+    password_check(passphrase)
+    params = new_kdf()
+    descriptor = {"kind": "pendrive", "id": identifier()}
+    header = {"magic": KEYFILE_MAGIC, "version": 2, "descriptor": descriptor,
+              "kdf": params}
+    keys = factor_keys([derive_password(passphrase, params)], canonical(header))
+    secret = random_key()
+    doc = {"header": header, "secret": seal(secret, keys, canonical(header))}
+    write(path, canonical(doc), KEYFILE_LIMIT, replace=False)
+    factor = open_pendrive(path, passphrase)
+    if factor.secret != secret:
+        raise AuthenticationError("Keyfile verification failed")
+    return factor
+
+
+def open_pendrive(path, passphrase):
+    doc = parse(read(path, KEYFILE_LIMIT))
+    fields(doc, ("header", "secret"))
+    head = doc["header"]
+    fields(head, ("magic", "version", "descriptor", "kdf"))
+    if head["magic"] != KEYFILE_MAGIC or head["version"] != 2:
+        raise FormatError("Unsupported keyfile")
+    fields(head["descriptor"], ("kind", "id"))
+    if head["descriptor"]["kind"] != "pendrive":
+        raise FormatError("Not a pendrive keyfile")
+    keys = factor_keys([derive_password(passphrase, head["kdf"])], canonical(head))
+    return Factor(head["descriptor"], unseal(doc["secret"], keys, canonical(head), 32),
+                  str(Path(path).resolve()))
+
+
+def _fido_client(pin, presence):
+    try:
+        from fido2.client import Fido2Client, DefaultClientDataCollector, UserInteraction
+        from fido2.hid import CtapHidDevice
+        from fido2.server import Fido2Server
+        from fido2.webauthn import PublicKeyCredentialRpEntity
+    except ImportError:
+        raise FactorUnavailable("Install python-fido2 with USB support") from None
+
+    class Interaction(UserInteraction):
+        def prompt_up(self):
+            presence()
+
+        def request_pin(self, permissions, rp_id):
+            return pin()
+
+        def request_uv(self, permissions, rp_id):
+            return True
+
+    devices = list(CtapHidDevice.list_devices())
+    if len(devices) != 1:
+        for device in devices:
+            device.close()
+        raise FactorUnavailable("Connect exactly one FIDO2 security key")
+    device = devices[0]
+    try:
+        client = Fido2Client(device, DefaultClientDataCollector("https://localhost"),
+                             user_interaction=Interaction())
+        server = Fido2Server(PublicKeyCredentialRpEntity(id="localhost", name="Encrypter"))
+        return device, client, server
+    except BaseException:
+        device.close()
+        raise
+
+
+def enroll_fido(pin, presence=lambda: None):
+    device, client, server = _fido_client(pin, presence)
+    try:
+        options, state = server.register_begin(
+            {"id": random_key(), "name": "encrypter", "displayName": "Encrypter"},
+            user_verification="required", authenticator_attachment="cross-platform",
+            extensions={"prf": {}})
+        response = client.make_credential(options.public_key)
+        auth = server.register_complete(state, response)
+        if auth.credential_data is None:
+            raise FactorUnavailable("Credential enrollment failed")
+        descriptor = {"kind": "fido2", "id": identifier(),
+                      "credential": encode(bytes(auth.credential_data)),
+                      "salt": encode(random_key())}
+    except Exception as exc:
+        raise FactorUnavailable("Security key enrollment failed") from exc
+    finally:
+        device.close()
+    return open_fido(descriptor, pin, presence)
+
+
+def open_fido(descriptor, pin, presence=lambda: None):
+    fields(descriptor, ("kind", "id", "credential", "salt"))
+    if descriptor["kind"] != "fido2":
+        raise FormatError("Invalid security key")
+    device, client, server = _fido_client(pin, presence)
+    try:
+        from fido2.webauthn import AttestedCredentialData
+        from fido2.utils import websafe_encode, websafe_decode
+        credential = AttestedCredentialData(decode(descriptor["credential"], maximum=8192))
+        options, state = server.authenticate_begin(
+            [credential], user_verification="required",
+            extensions={"prf": {"eval": {"first": websafe_encode(decode(descriptor["salt"], 32))}}})
+        response = client.get_assertion(options.public_key).get_response(0)
+        server.authenticate_complete(state, [credential], response)
+        outputs = dict(response.client_extension_results)
+        secret = websafe_decode(outputs["prf"]["results"]["first"])
+        return Factor(descriptor, secret, device.descriptor.path)
+    except Exception as exc:
+        raise FactorUnavailable("Security key verification or PRF failed") from exc
+    finally:
+        device.close()
+
+
+def external_present(kind, source):
+    if source is None:
+        return True
+    if kind == "pendrive":
+        return Path(source).is_file()
+    if kind == "fido2":
+        try:
+            from fido2.hid import CtapHidDevice
+            devices = list(CtapHidDevice.list_devices())
+        except (ImportError, OSError):
+            return False
+        try:
+            return any(device.descriptor.path == source for device in devices)
+        finally:
+            for device in devices:
+                device.close()
+    return False
