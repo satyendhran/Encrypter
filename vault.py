@@ -1,10 +1,13 @@
 import base64
+import copy
 import binascii
 import hashlib
 import json
 import os
 import secrets
 import struct
+import time
+from pathlib import Path
 from collections.abc import Mapping
 
 from cryptography.exceptions import InvalidTag
@@ -721,3 +724,256 @@ def restore_backup(path, tier, system_key, pendrive_key, password=None):
             safe_write(path + ".corrupt", _read(path))
         safe_write(path, blob)
         return fingerprint(blob)
+
+
+if __package__:
+    from .config import V2_MAGIC, V2_VERSION
+    from .crypto import (AuthenticationError, FactorUnavailable, FormatError, MAX_ITEMS, MAX_RECORD, MAX_SIZE, SUITE, canonical, decode, derive_password, digest, equal, factor_keys, fields, identifier, new_kdf, pair, parse, password_check, recovery_secret, seal, unseal, validate_kdf, DeviceProvider, external_present)
+else:
+    from config import V2_MAGIC, V2_VERSION
+    from crypto import (AuthenticationError, FactorUnavailable, FormatError, MAX_ITEMS, MAX_RECORD, MAX_SIZE, SUITE, canonical, decode, derive_password, digest, equal, factor_keys, fields, identifier, new_kdf, pair, parse, password_check, recovery_secret, seal, unseal, validate_kdf, DeviceProvider, external_present)
+if __package__:
+    from .files import read, remove, write
+else:
+    from files import read, remove, write
+
+TIERS = {"normal": 300, "safety": 120, "confidential": 60}
+MODES = {"none": (), "pendrive": ("pendrive",), "fido2": ("fido2",),
+         "either": ("pendrive", "fido2"), "both": ("fido2", "pendrive")}
+MAGIC = V2_MAGIC
+MAX_SLOTS = 32
+
+
+def _combination(tier, mode, descriptors):
+    if not isinstance(tier, str) or not isinstance(mode, str) or tier not in TIERS or mode not in MODES:
+        raise FormatError("Invalid vault policy")
+    if tier != "normal" and mode == "none":
+        raise VaultError("An external key is required")
+    kinds = tuple(sorted(item["kind"] for item in descriptors))
+    if mode == "either":
+        valid = kinds in (("pendrive",), ("fido2",))
+    else:
+        valid = kinds == tuple(sorted(MODES[mode]))
+    if not valid or len({item["id"] for item in descriptors}) != len(descriptors):
+        raise AuthenticationError("Required external keys are missing")
+
+
+def _descriptor_list(factors):
+    return [factor.descriptor for factor in sorted(factors, key=lambda x: x.descriptor["kind"])]
+
+
+def _external_parts(factors, descriptors):
+    by_id = {factor.descriptor["id"]: factor for factor in factors}
+    if len(by_id) != len(factors):
+        raise AuthenticationError("Duplicate external key")
+    result = []
+    for descriptor in descriptors:
+        factor = by_id.get(descriptor["id"])
+        if factor is None or factor.descriptor != descriptor:
+            raise AuthenticationError("Required external key missing")
+        result.append(factor.secret)
+    return result
+
+
+def _base(header):
+    return {key: header[key] for key in ("magic", "version", "suite", "id", "tier", "mode")}
+
+
+def _slot_context(header, slot):
+    return canonical({"vault": _base(header), "slot": {
+        key: value for key, value in slot.items() if key != "wrapped"
+    }})
+
+
+def _slot_parts(header, slot, credential, device, factors):
+    external = _external_parts(factors, slot["factors"])
+    if slot["purpose"] == "daily":
+        if device is None:
+            raise AuthenticationError("Computer key required")
+        secret = derive_password(credential, slot["kdf"])
+        return [secret, device] + external
+    expected = 2 if header["tier"] == "confidential" else 1
+    if not isinstance(credential, (list, tuple)) or len(credential) != expected:
+        raise AuthenticationError("Recovery materials required")
+    recovery = [decode(code, 32) for code in credential]
+    if len(set(recovery)) != len(recovery):
+        raise AuthenticationError("Separate recovery materials required")
+    return recovery + external
+
+
+def _make_slot(header, purpose, factors, credential, device, roots, params=None):
+    descriptors = _descriptor_list(factors)
+    _combination(header["tier"], header["mode"], descriptors)
+    slot = {"id": identifier(), "purpose": purpose, "factors": descriptors,
+            "kdf": (params or new_kdf()) if purpose == "daily" else None}
+    context = _slot_context(header, slot)
+    keys = factor_keys(_slot_parts(header, slot, credential, device, factors), context)
+    slot["wrapped"] = seal(b"".join(roots), keys, context)
+    return slot
+
+
+def _verify_slots(header, slots):
+    if not isinstance(slots, list) or not 2 <= len(slots) <= MAX_SLOTS:
+        raise FormatError("Invalid unlock slots")
+    seen, daily, recovery = set(), set(), set()
+    for slot in slots:
+        fields(slot, ("id", "purpose", "factors", "kdf", "wrapped"))
+        if not isinstance(slot["id"], str) or len(slot["id"]) != 32 or slot["id"] in seen:
+            raise FormatError("Invalid slot ID")
+        seen.add(slot["id"])
+        if slot["purpose"] not in ("daily", "recovery"):
+            raise FormatError("Invalid slot purpose")
+        if not isinstance(slot["factors"], list) or len(slot["factors"]) > 2:
+            raise FormatError("Invalid factor descriptors")
+        for desc in slot["factors"]:
+            if not isinstance(desc, dict) or desc.get("kind") not in ("pendrive", "fido2"):
+                raise FormatError("Invalid factor")
+            fields(desc, ("kind", "id") if desc["kind"] == "pendrive"
+                   else ("kind", "id", "credential", "salt"))
+            if not isinstance(desc["id"], str) or len(desc["id"]) != 32:
+                raise FormatError("Invalid factor ID")
+        _combination(header["tier"], header["mode"], slot["factors"])
+        decode(slot["wrapped"], maximum=144)
+        if slot["purpose"] == "daily":
+            validate_kdf(slot["kdf"])
+            daily.update(d["id"] for d in slot["factors"])
+        else:
+            if slot["kdf"] is not None:
+                raise FormatError("Unexpected recovery KDF")
+            recovery.update(d["id"] for d in slot["factors"])
+    if {slot["purpose"] for slot in slots} != {"daily", "recovery"}:
+        raise FormatError("Both daily and recovery access required")
+    if daily & recovery:
+        raise VaultError("Enroll independent spare external keys")
+    if header["mode"] == "either":
+        kinds = {d["kind"] for s in slots if s["purpose"] == "daily" for d in s["factors"]}
+        if kinds != {"pendrive", "fido2"}:
+            raise VaultError("Both daily alternatives must be enrolled")
+
+
+def _header(doc):
+    fields(doc, ("header", "slots", "records", "manifest"))
+    head = doc["header"]
+    fields(head, ("magic", "version", "suite", "id", "tier", "mode", "generation", "previous"))
+    if head["magic"] != MAGIC or head["version"] != V2_VERSION or head["suite"] != SUITE:
+        raise FormatError("Unsupported vault format")
+    if not isinstance(head["id"], str) or len(head["id"]) != 32:
+        raise FormatError("Invalid vault ID")
+    try:
+        bytes.fromhex(head["id"])
+    except ValueError:
+        raise FormatError("Invalid vault ID") from None
+    if type(head["generation"]) is not int or head["generation"] < 1:
+        raise FormatError("Invalid generation")
+    if not isinstance(head["previous"], str) or len(head["previous"]) not in (0, 64):
+        raise FormatError("Invalid previous digest")
+    if (not isinstance(head["tier"], str) or not isinstance(head["mode"], str)
+            or head["tier"] not in TIERS or head["mode"] not in MODES):
+        raise FormatError("Invalid tier")
+    _verify_slots(head, doc["slots"])
+    if not isinstance(doc["records"], dict) or len(doc["records"]) > MAX_ITEMS:
+        raise FormatError("Invalid records")
+    if any(not isinstance(k, str) or len(k) != 32 or not isinstance(v, str) or not v.isascii()
+           for k, v in doc["records"].items()):
+        raise FormatError("Invalid record")
+    return head
+
+
+def _manifest_context(doc):
+    return canonical({"header": doc["header"], "slots": doc["slots"],
+                      "records": {name: digest(value.encode("ascii"))
+                                  for name, value in doc["records"].items()}})
+
+
+def _record_context(header, item_id):
+    return canonical({"vault": _base(header), "record": item_id})
+
+
+def _validate_item(item):
+    if not isinstance(item, dict) or not isinstance(item.get("title"), str):
+        raise FormatError("Item needs a title")
+    if not item["title"].strip() or len(item["title"]) > 256:
+        raise FormatError("Invalid item title")
+    if not isinstance(item.get("type", "login"), str):
+        raise FormatError("Invalid item type")
+    if len(canonical(item)) > MAX_RECORD:
+        raise FormatError("Item too large")
+    return item
+
+
+def _manifest(doc, roots):
+    value = parse(unseal(doc["manifest"], roots, _manifest_context(doc)))
+    fields(value, ("index",))
+    index = value["index"]
+    if not isinstance(index, dict) or set(index) != set(doc["records"]):
+        raise FormatError("Invalid encrypted index")
+    for metadata in index.values():
+        fields(metadata, ("title", "type"))
+        if not all(isinstance(v, str) for v in metadata.values()):
+            raise FormatError("Invalid encrypted index")
+    return index
+
+
+def _finish(doc, index, roots):
+    doc["manifest"] = seal(canonical({"index": index}), roots, _manifest_context(doc))
+    _header(doc)
+    _manifest(doc, roots)
+    data = canonical(doc)
+    if len(data) > MAX_SIZE:
+        raise FormatError("Vault is too large")
+    return data
+
+
+def _unlock(doc, password, factors, device, purpose):
+    head = _header(doc)
+    relevant = [slot for slot in doc["slots"] if slot["purpose"] == purpose]
+    for slot in relevant:
+        try:
+            context = _slot_context(head, slot)
+            keys = factor_keys(_slot_parts(head, slot, password, device, factors), context)
+            raw = unseal(slot["wrapped"], keys, context, 64)
+            if len(raw) != 64:
+                raise FormatError("Invalid root keys")
+            roots = (raw[:32], raw[32:])
+            index = _manifest(doc, roots)
+            return roots, index
+        except AuthenticationError:
+            continue
+    raise AuthenticationError("Wrong credentials or missing required factors")
+
+
+def _interactive_unlock(doc, password, factors, device, path):
+    head = _header(doc)
+    vault_id = head["id"]
+    with file_lock(str(path)):
+        state = parse(device.get_attempts(vault_id), 4096)
+        fields(state, ("failures", "until"))
+        failures, until = state["failures"], state["until"]
+        if (type(failures) is not int or not 0 <= failures <= 1000000
+                or type(until) is not int or until < 0):
+            raise FormatError("Invalid authentication state")
+        now = int(time.time())
+        if until > now:
+            raise AuthenticationError(f"Try again in {min(until - now, 960)} seconds")
+        try:
+            result = _unlock(doc, password, factors, device.open(vault_id, head["tier"]), "daily")
+        except AuthenticationError:
+            failures = min(failures + 1, 1000000)
+            until = now + 30 * (2 ** min(failures - 3, 5)) if failures >= 3 else 0
+            device.set_attempts(vault_id, canonical({"failures": failures, "until": until}))
+            raise
+        if failures or until:
+            device.set_attempts(vault_id, canonical({"failures": 0, "until": 0}))
+        return result
+
+
+def inspect(path):
+    path = Path(path)
+    source = path if path.exists() else path.with_name(path.name + ".pending")
+    doc = parse(read(source))
+    head = _header(doc)
+    return copy.deepcopy({"tier": head["tier"], "mode": head["mode"], "slots": [
+        {"purpose": slot["purpose"], "factors": slot["factors"]} for slot in doc["slots"]
+    ]})
+
+
