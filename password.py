@@ -3,6 +3,7 @@ import binascii
 import hmac
 import secrets
 import struct
+import string
 import time
 from collections.abc import Mapping
 from urllib.parse import parse_qs, quote, unquote, urlencode, urlparse
@@ -314,3 +315,60 @@ def copy_temp(secret):
                 pyperclip.copy("")
         except pyperclip.PyperclipException:
             pass
+
+
+if __package__:
+    from .crypto import FormatError, VaultError
+else:
+    from crypto import FormatError, VaultError
+
+def generate_password(length=24):
+    if type(length) is not int or not 16 <= length <= 256:
+        raise VaultError("Password length must be between 16 and 256")
+    alphabet = string.ascii_letters + string.digits + "!@#$%^&*_-+=?"
+    while True:
+        value = "".join(secrets.choice(alphabet) for _ in range(length))
+        if all(any(c in group for c in value) for group in
+               (string.ascii_lowercase, string.ascii_uppercase, string.digits, "!@#$%^&*_-+=?")):
+            return value
+
+
+def authenticator(value):
+    if not isinstance(value, str) or len(value) > 4096:
+        raise FormatError("Invalid TOTP settings")
+    if _pyotp is None:
+        raise VaultError("Install pyotp to use account TOTP")
+    try:
+        token = _pyotp.parse_uri(value) if value.startswith("otpauth://") else _pyotp.TOTP(value)
+        if not isinstance(token, _pyotp.TOTP) or token.digits not in (6, 8):
+            raise ValueError
+        if not 1 <= token.interval <= 120 or token.digest().name not in ("sha1", "sha256", "sha512"):
+            raise ValueError
+        seed = token.secret.upper()
+        decoded = base64.b32decode(seed + "=" * (-len(seed) % 8), casefold=True)
+        if len(decoded) < 16:
+            raise ValueError
+        token.now()
+        return token
+    except (ValueError, TypeError, AttributeError):
+        raise FormatError("Invalid or weak TOTP secret") from None
+
+
+def code(value, at=None):
+    token = authenticator(value)
+    now = time.time() if at is None else at
+    return token.at(now), token.interval - int(now) % token.interval
+
+
+def _audit(items):
+    passwords = {}
+    weak = []
+    for item_id, item in items:
+        password = item.get("password")
+        if not isinstance(password, str) or not password:
+            continue
+        passwords.setdefault(password, []).append(item_id)
+        if len(password) < 12 or len(set(password)) < 6:
+            weak.append(item_id)
+    reused = [group for group in passwords.values() if len(group) > 1]
+    return {"weak": weak, "reused": reused}
