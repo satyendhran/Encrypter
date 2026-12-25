@@ -977,3 +977,55 @@ def inspect(path):
     ]})
 
 
+def _anchor(device, vault_id):
+    value = parse(device.get_anchor(vault_id), 4096)
+    fields(value, ("current", "pending"))
+    if any(not isinstance(v, str) or len(v) not in (0, 64) for v in value.values()):
+        raise FormatError("Invalid generation anchor")
+    return value
+
+
+def _load(path, device):
+    path = Path(path)
+    pending_path = path.with_name(path.name + ".pending")
+    with file_lock(str(path)):
+        data = read(path) if path.exists() else read(pending_path)
+        head = _header(parse(data))
+        anchor = _anchor(device, head["id"])
+        current = digest(data)
+        if anchor["pending"]:
+            if current != anchor["pending"] or not path.exists():
+                if current != anchor["current"] and path.exists():
+                    raise VaultError("Vault rollback or unexpected generation")
+                candidate = read(pending_path)
+                if digest(candidate) != anchor["pending"]:
+                    raise VaultError("Interrupted commit needs recovery")
+                write(path, candidate)
+                data = candidate
+            device.set_anchor(head["id"], canonical({"current": digest(data), "pending": ""}))
+            remove(pending_path)
+        elif current != anchor["current"]:
+            raise VaultError("Vault generation changed or rollback detected")
+        return data
+
+
+def _commit(path, device, vault_id, data, expected=""):
+    path = Path(path)
+    pending = path.with_name(path.name + ".pending")
+    with file_lock(str(path)):
+        if expected:
+            previous = read(path)
+            if digest(previous) != expected or _anchor(device, vault_id) != {
+                "current": expected, "pending": ""
+            }:
+                raise VaultError("Vault changed, reopen before saving")
+            write(path.with_name(path.name + ".previous"), previous)
+        elif path.exists() or pending.exists():
+            raise VaultError("Vault already exists or enrollment is pending")
+        write(pending, data)
+        device.set_anchor(vault_id, canonical({"current": expected, "pending": digest(data)}))
+        write(path, data, replace=bool(expected))
+        device.set_anchor(vault_id, canonical({"current": digest(data), "pending": ""}))
+        remove(pending)
+
+
