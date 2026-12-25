@@ -1029,3 +1029,254 @@ def _commit(path, device, vault_id, data, expected=""):
         remove(pending)
 
 
+def create(path, tier, mode, password, daily, spares, recovery, device=None, kdf=None, items=None):
+    password_check(password)
+    path = Path(path)
+    if path.exists() or path.with_name(path.name + ".pending").exists():
+        raise VaultError("Vault already exists")
+    if not daily or not spares:
+        raise VaultError("Daily and recovery enrollment required")
+    for group in (*daily, *spares):
+        _combination(tier, mode, _descriptor_list(group))
+    device = device or DeviceProvider()
+    head = {"magic": MAGIC, "version": V2_VERSION, "suite": SUITE, "id": identifier(),
+            "tier": tier, "mode": mode, "generation": 1, "previous": ""}
+    computer = device.create(head["id"], tier)
+    roots = pair()
+    doc = {"header": head, "slots": [], "records": {}, "manifest": ""}
+    for group in daily:
+        doc["slots"].append(_make_slot(head, "daily", group, password, computer, roots, kdf))
+    for group in spares:
+        doc["slots"].append(_make_slot(head, "recovery", group, recovery, None, roots))
+    _verify_slots(head, doc["slots"])
+    index = {}
+    if items:
+        if len(items) > MAX_ITEMS:
+            raise FormatError("Too many items")
+        for item in items:
+            item = _validate_item(item)
+            item_id = identifier()
+            doc["records"][item_id] = seal(canonical(item), roots, _record_context(head, item_id))
+            index[item_id] = {"title": item["title"], "type": item.get("type", "login")}
+    data = _finish(doc, index, roots)
+    for group in daily:
+        _unlock(doc, password, group, computer, "daily")
+    for group in spares:
+        _unlock(doc, recovery, group, None, "recovery")
+    _commit(path, device, head["id"], data)
+    return Session(path, device, doc, roots, index, digest(data))
+
+
+def open_vault(path, password, factors=(), device=None):
+    device = device or DeviceProvider()
+    data = _load(path, device)
+    doc = parse(data)
+    roots, index = _interactive_unlock(doc, password, factors, device, path)
+    return Session(path, device, doc, roots, index, digest(data), factors)
+
+
+def new_recovery(tier):
+    if tier not in TIERS:
+        raise VaultError("Unknown tier")
+    return [recovery_secret() for _ in range(2 if tier == "confidential" else 1)]
+
+
+def recover(source, destination, recovery, old_factors, password, daily, spares,
+            new_recovery_codes, device=None, kdf=None):
+    doc = parse(read(source))
+    head = _header(doc)
+    roots, index = _unlock(doc, recovery, old_factors, None, "recovery")
+    items = [_validate_item(parse(unseal(doc["records"][item_id], roots,
+             _record_context(head, item_id), MAX_RECORD))) for item_id in index]
+    return create(destination, head["tier"], head["mode"], password, daily, spares,
+                  new_recovery_codes, device, kdf, items)
+
+
+class Session:
+    def __init__(self, path, device, doc, roots, index, fingerprint, factors=()):
+        self.path, self._device = Path(path), device
+        self._doc, self._index, self._fingerprint = doc, index, fingerprint
+        self._roots = tuple(bytearray(key) for key in roots)
+        self._last = time.monotonic()
+        self._closed = False
+        self._external = tuple((factor.descriptor["kind"], factor.source) for factor in factors
+                               if factor.source is not None)
+        self._presence_checked = 0.0
+
+    @property
+    def tier(self):
+        return self._doc["header"]["tier"]
+
+    def _require(self):
+        if self.expired():
+            self.close()
+            raise AuthenticationError("Vault is locked")
+        self._last = time.monotonic()
+
+    def expired(self):
+        now = time.monotonic()
+        if self._closed or now - self._last >= TIERS[self.tier]:
+            return True
+        if self._external and now - self._presence_checked >= 0.5:
+            self._presence_checked = now
+            if not all(external_present(kind, source) for kind, source in self._external):
+                self.close()
+                return True
+        return False
+
+    def _keys(self):
+        return tuple(bytes(key) for key in self._roots)
+
+    def _fresh(self, password, factors):
+        self._require()
+        roots, _ = _interactive_unlock(self._doc, password, factors, self._device, self.path)
+        if not equal(b"".join(roots), b"".join(self._keys())):
+            raise AuthenticationError("Fresh authentication failed")
+
+    def list(self, query=""):
+        self._require()
+        return {key: dict(value) for key, value in self._index.items()
+                if query.casefold() in value["title"].casefold()}
+
+    def _item(self, item_id):
+        self._require()
+        if item_id not in self._index:
+            raise VaultError("Item not found")
+        return _validate_item(parse(unseal(self._doc["records"][item_id], self._keys(),
+            _record_context(self._doc["header"], item_id), MAX_RECORD)))
+
+    def reveal(self, item_id, password=None, factors=()):
+        if self.tier == "confidential":
+            self._fresh(password, factors)
+        return self._item(item_id)
+
+    def put(self, item, item_id=None, password=None, factors=()):
+        self._require()
+        if item_id is not None and self.tier == "confidential":
+            self._fresh(password, factors)
+        item = _validate_item(copy.deepcopy(item))
+        if item_id is not None and item_id not in self._index:
+            raise VaultError("Item not found")
+        if item_id is not None:
+            previous = self._item(item_id)
+            history = list(previous.get("history", []))
+            if previous.get("password") not in (None, item.get("password")):
+                history.insert(0, {"password": previous["password"],
+                                   "changed": previous.get("modified")})
+            item["history"] = history[:5]
+        item["modified"] = int(time.time())
+        _validate_item(item)
+        if item_id is None:
+            if len(self._index) >= MAX_ITEMS:
+                raise VaultError("Too many items")
+            item_id = identifier()
+        records = dict(self._doc["records"])
+        index = copy.deepcopy(self._index)
+        records[item_id] = seal(canonical(item), self._keys(),
+                                _record_context(self._doc["header"], item_id))
+        index[item_id] = {"title": item["title"], "type": item.get("type", "login")}
+        self._save(records, index)
+        return item_id
+
+    def purge_history(self, item_id, password, factors=()):
+        self._fresh(password, factors)
+        item = self._item(item_id)
+        item["history"] = []
+        records = dict(self._doc["records"])
+        records[item_id] = seal(canonical(item), self._keys(),
+                                _record_context(self._doc["header"], item_id))
+        self._save(records, copy.deepcopy(self._index))
+
+    def delete(self, item_id, password, factors=()):
+        self._fresh(password, factors)
+        if item_id not in self._index:
+            raise VaultError("Item not found")
+        records, index = dict(self._doc["records"]), copy.deepcopy(self._index)
+        del records[item_id]
+        del index[item_id]
+        self._save(records, index)
+
+    def add_many(self, items):
+        self._require()
+        if len(self._index) + len(items) > MAX_ITEMS:
+            raise VaultError("Too many items")
+        records, index = dict(self._doc["records"]), copy.deepcopy(self._index)
+        for item in items:
+            item = _validate_item(item)
+            item_id = identifier()
+            records[item_id] = seal(canonical(item), self._keys(),
+                                    _record_context(self._doc["header"], item_id))
+            index[item_id] = {"title": item["title"], "type": item.get("type", "login")}
+        self._save(records, index)
+
+    def _save(self, records, index, slots=None):
+        self._require()
+        doc = copy.deepcopy(self._doc)
+        doc["header"]["generation"] += 1
+        doc["header"]["previous"] = self._fingerprint
+        doc["records"] = records
+        if slots is not None:
+            doc["slots"] = slots
+        data = _finish(doc, index, self._keys())
+        _commit(self.path, self._device, doc["header"]["id"], data, self._fingerprint)
+        self._doc, self._index, self._fingerprint = doc, index, digest(data)
+
+    def backup(self, destination, password, factors=()):
+        self._fresh(password, factors)
+        data = _load(self.path, self._device)
+        if digest(data) != self._fingerprint:
+            raise VaultError("Vault changed, reopen before backup")
+        write(destination, data, replace=False)
+
+    def transfer(self, destination, ids, password, factors=(),
+                 destination_password=None, destination_factors=()):
+        self._fresh(password, factors)
+        destination._fresh(destination_password, destination_factors)
+        order = list(TIERS)
+        if order.index(destination.tier) < order.index(self.tier):
+            raise VaultError("Transfer to a lower tier is prohibited")
+        if self.path.resolve() == destination.path.resolve():
+            raise VaultError("Choose another vault")
+        destination.add_many([self._item(item_id) for item_id in ids])
+
+    def change_password(self, old, new, groups, kdf=None):
+        password_check(new)
+        if not groups:
+            raise VaultError("Supply all enrolled daily combinations")
+        self._fresh(old, groups[0])
+        head = self._doc["header"]
+        computer = self._device.open(head["id"], head["tier"])
+        old_slots = [slot for slot in self._doc["slots"] if slot["purpose"] == "daily"]
+        by_descriptor = {canonical(_descriptor_list(group)): group for group in groups}
+        if set(by_descriptor) != {canonical(slot["factors"]) for slot in old_slots}:
+            raise VaultError("Every daily slot must be supplied")
+        slots = [slot for slot in self._doc["slots"] if slot["purpose"] == "recovery"]
+        for slot in old_slots:
+            group = by_descriptor[canonical(slot["factors"])]
+            _unlock(self._doc, old, group, computer, "daily")
+            slots.append(_make_slot(head, "daily", group, new, computer, self._keys(), kdf))
+        self._save(self._doc["records"], self._index, slots)
+        self.close()
+
+    def rotate(self, destination, old_password, old_factors, new_password,
+               daily, spares, recovery, mode=None, kdf=None):
+        self._fresh(old_password, old_factors)
+        items = [self._item(item_id) for item_id in self._index]
+        result = create(destination, self.tier, mode or self._doc["header"]["mode"],
+                        new_password, daily, spares, recovery, self._device, kdf, items)
+        self.close()
+        return result
+
+    def close(self):
+        if not self._closed:
+            for key in self._roots:
+                wipe(key)
+            self._index.clear()
+            self._closed = True
+
+    def __enter__(self):
+        self._require()
+        return self
+
+    def __exit__(self, *args):
+        self.close()
