@@ -511,7 +511,7 @@ def verify_safety_totp(
     return policy is not None
 
 
-class StoreVault:
+class LegacyStoreVault:
     def __init__(
         self,
         path,
@@ -769,7 +769,7 @@ class StoreVault:
         self.close()
 
 
-def update_vault(
+def update_legacy_vault(
     path, tier, system_key, pendrive_key=None, fn=None, *, totp_code=None, password=None
 ):
     if fn is None and callable(pendrive_key):
@@ -778,7 +778,7 @@ def update_vault(
         raise TypeError("fn must be callable")
 
     with file_lock(path):
-        with StoreVault(
+        with LegacyStoreVault(
             path, system_key, tier, pendrive_key, totp_code=totp_code, password=password
         ) as store:
             result = fn(store)
@@ -913,40 +913,66 @@ def rotate_keys(
             return True
 
 
+if __package__:
+    from .crypto import (AuthenticationError, FormatError, FactorUnavailable, Factor, DeviceProvider, create_pendrive, open_pendrive, enroll_fido, open_fido, password_check)
+else:
+    from crypto import (AuthenticationError, FormatError, FactorUnavailable, Factor, DeviceProvider, create_pendrive, open_pendrive, enroll_fido, open_fido, password_check)
+if __package__:
+    from .vault import Session, create, inspect, new_recovery as _new_recovery, open_vault, recover
+else:
+    from vault import Session, create, inspect, new_recovery as _new_recovery, open_vault, recover
+if __package__:
+    from .portable import export_vault, read_export, import_bitwarden, restore_into, legacy_items
+else:
+    from portable import export_vault, read_export, import_bitwarden, restore_into, legacy_items
+if __package__:
+    from .password import generate_password, authenticator, code
+else:
+    from password import generate_password, authenticator, code
+
+
+def _tier_name(tier):
+    if type(tier) is int and tier in TIER_NAMES:
+        return TIER_NAMES[tier].decode("ascii")
+    return tier
+
+
+class StoreVault:
+    def __new__(cls, path, password, factors=(), device=None):
+        return open_vault(path, password, factors, device)
+
+    @staticmethod
+    def create(path, tier, mode, password, daily, spares, recovery, device=None, kdf=None):
+        return create(path, _tier_name(tier), mode, password, daily, spares,
+                      recovery, device, kdf)
+
+
+def create_vault(path, tier, mode, password, daily, spares, recovery, device=None, kdf=None):
+    return StoreVault.create(path, tier, mode, password, daily, spares, recovery, device, kdf)
+
+
+def new_recovery(tier):
+    return _new_recovery(_tier_name(tier))
+
+
+def update_vault(path, password, fn, *, factors=(), device=None):
+    if not callable(fn):
+        raise TypeError("fn must be callable")
+    with StoreVault(path, password, factors, device) as store:
+        return fn(store)
+
+
+def inspect_vault(path):
+    return inspect(path)
+
+
 __all__ = [
-    "VaultError",
-    "StoreVault",
-    "TOTPBackend",
-    "LocalTOTPBackend",
-    "PyOTPBackend",
-    "TIER_NORMAL",
-    "TIER_SAFETY",
-    "TIER_CONFIDENTIAL",
-    "change_password",
-    "check_password",
-    "configure_safety_totp",
-    "create_key",
-    "decrypt",
-    "encrypt",
-    "export_entries",
-    "generate_totp_secret",
-    "gen_pass",
-    "import_json",
-    "import_entries",
-    "normalize_totp",
-    "parse_totp_uri",
-    "recover_key",
-    "recovery_code",
-    "restore_backup",
-    "rotate_keys",
-    "setup_safety_totp",
-    "set_totp_backend",
-    "get_totp_backend",
-    "totp_settings",
-    "totp_now",
-    "totp_uri",
-    "totp_verify",
-    "unlock_key",
-    "update_vault",
-    "verify_safety_totp",
+    "VaultError", "AuthenticationError", "FormatError", "FactorUnavailable",
+    "StoreVault", "Session", "Factor", "DeviceProvider",
+    "TIER_NORMAL", "TIER_SAFETY", "TIER_CONFIDENTIAL",
+    "create_vault", "open_vault", "update_vault", "inspect_vault",
+    "create_pendrive", "open_pendrive", "enroll_fido", "open_fido",
+    "new_recovery", "recover", "password_check", "generate_password",
+    "authenticator", "code", "import_bitwarden", "read_export",
+    "export_vault", "restore_into", "legacy_items",
 ]
