@@ -304,6 +304,7 @@ class Desktop:
         self.root = root
         self.session = None
         self.path = None
+        self._last_tick = time.time()
         root.title("Encrypter 2.0")
         root.geometry("920x560")
         root.minsize(720, 450)
@@ -565,9 +566,37 @@ class Desktop:
             self.refresh()
 
     def tick(self):
-        if self.session and self.session.expired():
-            self.lock()
+        now = time.time()
+        if self.session:
+            if now - self._last_tick > 10 or self.session.expired() or self._desktop_locked():
+                self.lock()
+        self._last_tick = now
         self.root.after(500, self.tick)
+
+    @staticmethod
+    def _desktop_locked():
+        if sys.platform != "win32":
+            return False
+        import ctypes
+        from ctypes import wintypes
+        user = ctypes.WinDLL("user32", use_last_error=True)
+        user.OpenInputDesktop.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        user.OpenInputDesktop.restype = wintypes.HANDLE
+        user.CloseDesktop.argtypes = [wintypes.HANDLE]
+        handle = user.OpenInputDesktop(0, False, 0x0001)
+        if not handle:
+            return True
+        try:
+            name = ctypes.create_unicode_buffer(128)
+            size = wintypes.DWORD()
+            user.GetUserObjectInformationW.argtypes = [wintypes.HANDLE, ctypes.c_int,
+                                                      ctypes.c_void_p, wintypes.DWORD,
+                                                      ctypes.POINTER(wintypes.DWORD)]
+            result = user.GetUserObjectInformationW(handle, 2, name,
+                                                    ctypes.sizeof(name), ctypes.byref(size))
+            return not result or name.value.casefold() != "default"
+        finally:
+            user.CloseDesktop(handle)
 
     def lock(self):
         if self.session:
