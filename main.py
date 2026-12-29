@@ -305,6 +305,8 @@ class Desktop:
         self.session = None
         self.path = None
         self._last_tick = time.time()
+        self._recovery_clipboard = None
+        self._recovery_clipboard_timer = None
         root.title("Encrypter 2.0")
         root.geometry("920x560")
         root.minsize(720, 450)
@@ -403,6 +405,161 @@ class Desktop:
                    for desc in slot["factors"]]
         return password, factors
 
+    def _clipboard_sequence(self):
+        if sys.platform != "win32":
+            return None
+        import ctypes
+        from ctypes import wintypes
+        sequence = ctypes.WinDLL("user32").GetClipboardSequenceNumber
+        sequence.restype = wintypes.DWORD
+        return sequence() or None
+
+    def _copy_windows_recovery(self, value):
+        import ctypes
+        from ctypes import wintypes
+
+        user = ctypes.WinDLL("user32", use_last_error=True)
+        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        user.OpenClipboard.argtypes = [wintypes.HWND]
+        user.OpenClipboard.restype = wintypes.BOOL
+        user.EmptyClipboard.restype = wintypes.BOOL
+        user.CloseClipboard.restype = wintypes.BOOL
+        user.RegisterClipboardFormatW.argtypes = [wintypes.LPCWSTR]
+        user.RegisterClipboardFormatW.restype = wintypes.UINT
+        user.SetClipboardData.argtypes = [wintypes.UINT, ctypes.c_void_p]
+        user.SetClipboardData.restype = ctypes.c_void_p
+        kernel.GlobalAlloc.argtypes = [wintypes.UINT, ctypes.c_size_t]
+        kernel.GlobalAlloc.restype = ctypes.c_void_p
+        kernel.GlobalLock.argtypes = [ctypes.c_void_p]
+        kernel.GlobalLock.restype = ctypes.c_void_p
+        kernel.GlobalUnlock.argtypes = [ctypes.c_void_p]
+        kernel.GlobalUnlock.restype = wintypes.BOOL
+        kernel.GlobalFree.argtypes = [ctypes.c_void_p]
+        kernel.GlobalFree.restype = ctypes.c_void_p
+
+        def publish(format_id, data):
+            allocation = kernel.GlobalAlloc(0x0002, len(data))
+            if not allocation:
+                raise VaultError("Clipboard allocation failed")
+            try:
+                pointer = kernel.GlobalLock(allocation)
+                if not pointer:
+                    raise VaultError("Clipboard allocation could not be opened")
+                try:
+                    ctypes.memmove(pointer, data, len(data))
+                finally:
+                    kernel.GlobalUnlock(allocation)
+                if not user.SetClipboardData(format_id, allocation):
+                    raise VaultError("Clipboard copy failed")
+                allocation = None  # Windows owns the published buffer.
+            finally:
+                if allocation:
+                    kernel.GlobalFree(allocation)
+
+        if not user.OpenClipboard(self.root.winfo_id()):
+            raise VaultError("The clipboard is busy. Try Copy again.")
+        try:
+            if not user.EmptyClipboard():
+                raise VaultError("Could not open the clipboard for copying")
+            try:
+                # Publish the privacy flags and text in the same clipboard operation.
+                for name in ("ExcludeClipboardContentFromMonitorProcessing",
+                             "CanIncludeInClipboardHistory", "CanUploadToCloudClipboard"):
+                    format_id = user.RegisterClipboardFormatW(name)
+                    if not format_id:
+                        raise VaultError("Clipboard privacy controls are unavailable")
+                    publish(format_id, bytes(4))
+                publish(13, value.encode("utf-16-le") + b"\x00\x00")
+            except BaseException:
+                user.EmptyClipboard()
+                raise
+        finally:
+            user.CloseClipboard()
+
+    def _clear_recovery_clipboard(self):
+        if self._recovery_clipboard_timer is not None:
+            try:
+                self.root.after_cancel(self._recovery_clipboard_timer)
+            except tk.TclError:
+                pass
+            self._recovery_clipboard_timer = None
+        copied = self._recovery_clipboard
+        self._recovery_clipboard = None
+        if copied is None:
+            return
+        value, sequence = copied
+        try:
+            if sequence is not None and self._clipboard_sequence() != sequence:
+                return
+            if self.root.clipboard_get() == value:
+                self.root.clipboard_clear()
+        except tk.TclError:
+            pass
+
+    def _copy_recovery(self, value):
+        self._clear_recovery_clipboard()
+        if sys.platform == "win32":
+            self._copy_windows_recovery(value)
+        else:
+            self.root.clipboard_clear()
+            self.root.clipboard_append(value)
+            self.root.update_idletasks()
+        self._recovery_clipboard = (value, self._clipboard_sequence())
+        self._recovery_clipboard_timer = self.root.after(60000, self._clear_recovery_clipboard)
+
+    def show_recovery(self, codes):
+        dialog = tk.Toplevel(self.root)
+        dialog.title("Recovery keys")
+        dialog.transient(self.root)
+        dialog.resizable(False, False)
+        panel = ttk.Frame(dialog, padding=20)
+        panel.pack(fill="both", expand=True)
+        ttk.Label(panel, text="Save your recovery keys", style="Title.TLabel").pack(anchor="w")
+        ttk.Label(panel, text="Copy each key separately and store it offline in a safe location.",
+                  wraplength=460).pack(anchor="w", pady=(8, 14))
+        status = ttk.Label(panel, text="")
+
+        def copy_key(value, index):
+            try:
+                self._copy_recovery(value)
+                status.configure(text=f"Recovery key {index} copied for up to 60 seconds.")
+            except (VaultError, tk.TclError) as exc:
+                status.configure(text=str(exc))
+            return "break"
+
+        for index, value in enumerate(codes, 1):
+            ttk.Label(panel, text=f"Recovery key {index}").pack(anchor="w", pady=(8, 4))
+            row = ttk.Frame(panel)
+            row.pack(fill="x")
+            entry = ttk.Entry(row, width=50, exportselection=False)
+            entry.insert(0, value)
+            entry.configure(state="readonly")
+            entry.pack(side="left", fill="x", expand=True)
+            entry.bind("<<Copy>>", lambda _, key=value, number=index: copy_key(key, number))
+            ttk.Button(row, text="Copy", command=lambda key=value, number=index:
+                       copy_key(key, number)).pack(side="left", padx=(8, 0))
+        status.pack(anchor="w", pady=(12, 8))
+        if sys.platform != "win32":
+            ttk.Label(panel, text="Clipboard managers may keep copies. Use a trusted clipboard.",
+                      wraplength=460).pack(anchor="w", pady=(0, 8))
+        accepted = False
+
+        def proceed():
+            nonlocal accepted
+            accepted = True
+            dialog.destroy()
+
+        controls = ttk.Frame(panel)
+        controls.pack(fill="x", pady=(12, 0))
+        ttk.Button(controls, text="Cancel", command=dialog.destroy).pack(side="left")
+        ttk.Button(controls, text="I've saved my keys", command=proceed).pack(side="right")
+        dialog.protocol("WM_DELETE_WINDOW", dialog.destroy)
+        dialog.grab_set()
+        dialog.wait_window()
+        if not accepted:
+            self._clear_recovery_clipboard()
+            raise Canceled("Recovery enrollment canceled")
+
     def new(self):
         path = self.file("Create encrypted vault", True)
         tier = self.ask("Tier (normal, safety, confidential)").strip().lower()
@@ -411,6 +568,7 @@ class Desktop:
             raise VaultError("Invalid tier or external mode")
         if tier != "normal" and mode == "none":
             raise VaultError("An external key is required")
+        self.lock()
         password = self.strong("Master passphrase")
 
         def enroll(selected, label):
@@ -430,11 +588,13 @@ class Desktop:
             raise VaultError("Invalid spare type")
         spares = [enroll(spare_mode, "spare")]
         codes = new_recovery(tier)
-        messagebox.showinfo("Recovery", "Store these offline in safe locations.\n\n" +
-                            "\n\n".join(codes), parent=self.root)
-        for index, value in enumerate(codes, 1):
-            if self.ask(f"Retype recovery secret {index}", True) != value:
-                raise VaultError("Recovery confirmation failed")
+        try:
+            self.show_recovery(codes)
+            for index, value in enumerate(codes, 1):
+                if self.ask(f"Retype recovery secret {index}", True) != value:
+                    raise VaultError("Recovery confirmation failed")
+        finally:
+            self._clear_recovery_clipboard()
         session = create(path, tier, mode, password, daily, spares, codes)
         self.lock()
         self.path, self.session = path, session
@@ -599,6 +759,7 @@ class Desktop:
             user.CloseDesktop(handle)
 
     def lock(self):
+        self._clear_recovery_clipboard()
         if self.session:
             self.session.close()
             self.session = None
